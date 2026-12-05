@@ -77,7 +77,6 @@ let settingsMap = null;
 let currentUser = null;
 let userEmail = null;
 let currentLang = 'zh';
-let accountManagementActive = false;
 let accountManagementBusy = false;
 let userDoc = null; // this variable will contain all data under this userId in the Users collection
 let householdDocs = {}; // this variable will contain all data of each household to which this userId has access
@@ -268,7 +267,7 @@ const translations = {
     noSecondaryCategories: "No secondary categories yet.",
     cancel: "Cancel",
     reorderInstructions: `
-      <p>Drag the ≡ icon on the right to <strong>reorder items</strong>. Use the checkboxes on the left to <strong>select multiple items for deletion</strong>.</p>
+      <p>Drag with a mouse or long-press to reorder. Drop on the center of a primary category to move an eligible category inside it. Use the checkboxes to select items for deletion.</p>
       <p><strong>Please note:</strong> deleting a label will <strong>permanently remove all associated transactions</strong>. Deleting a <strong>primary category</strong> will also <strong>permanently remove all of its secondary categories and their associated transactions</strong>.</p>`,
     myHouseholdsTitle: "My Households",
     manageHousehold: "Invite or remove users",
@@ -426,7 +425,7 @@ const translations = {
     noSecondaryCategories: "暂无二级分类",
     cancel: "取消",
     reorderInstructions: `
-      <p>拖动右侧的 ≡ 图标即可<strong>重新排序</strong>。使用左侧的复选框可<strong>一次选择多个项目进行删除</strong>。</p>
+      <p>使用鼠标拖动或长按排序；放在一级分类中间可将符合条件的分类移入。使用左侧复选框可一次选择多个项目进行删除。</p>
       <p><strong>请注意：</strong> 删除标签将<strong>永久删除其关联的所有交易</strong>。删除<strong>一级分类</strong>时，其下所有<strong>二级分类</strong>及其关联的交易也会被<strong>永久删除</strong>。</p>`,
     myHouseholdsTitle: "我的家庭",
     manageHousehold: "邀请或移除用户",
@@ -805,6 +804,12 @@ async function showRepoSelectionAndMergeRepos(ledgerRepos, incompatible) {
         delete localLogMap[localId];
         delete lastSyncedMap[localId];
         delete settingsMap[localId];
+        const changes = readPendingChanges();
+        changes.forEach(change => {
+          if (change.scope === String(localId)) change.scope = String(targetId);
+          if (change.scope === "grocery" && change.repoId === String(localId)) change.repoId = String(targetId);
+        });
+        localStorage.setItem(pendingSyncKey, JSON.stringify(changes));
 
         // Remove skipSync if merging now
         const repo = selectedRepos.ledgerRepos.find(r => r.id == localId);
@@ -984,8 +989,307 @@ function updateSyncProgress(percent, clear = false) { // clear=true forces remov
   }
 }
 
+const pendingSyncKey = "ledger-pending-sync-v1";
+const syncGuardKey = "ledger-sync-interrupted-v1";
+let pendingSyncBusy = false;
+let activeSyncChangeIds = null;
+let activeSyncCloudWins = null;
+let activeSyncCloudApplied = null;
+
+function readPendingChanges() {
+  const raw = localStorage.getItem(pendingSyncKey);
+  if (!raw) return [];
+  const changes = JSON.parse(raw);
+  if (!Array.isArray(changes)) throw new Error("Invalid pending sync record");
+  return changes;
+}
+
+function queueSyncChange(options, zh, en) {
+  try {
+    const changes = readPendingChanges();
+    changes.push({
+      id: crypto.randomUUID(),
+      scope: options.grocery ? "grocery" : options.syncPersonalSettings ? "personal" : String(options.repoId),
+      ...(options.grocery ? { repoId: String(options.repoId) } : {}),
+      zh,
+      en,
+      timestamp: Date.now()
+    });
+    localStorage.setItem(pendingSyncKey, JSON.stringify(changes));
+    renderPendingSyncBubble();
+  } catch (error) {
+    console.error("Failed to record pending change:", error);
+    showStatusMessage(currentLang === "zh"
+      ? "更改已保存，但无法记录待同步状态，请检查浏览器存储。"
+      : "Saved locally, but the pending sync record could not be stored. Check browser storage.", "error", 8000);
+    throw error;
+  }
+}
+
+function assertSyncChangesUnchanged() {
+  if (!activeSyncChangeIds) return;
+  const ids = readPendingChanges().map(change => change.id);
+  if (JSON.stringify(ids) !== activeSyncChangeIds) {
+    throw new Error("Local changes occurred while synchronization was running");
+  }
+}
+
+function markCloudOverwrite(scope, changed) {
+  if (activeSyncCloudApplied && changed) {
+    activeSyncCloudApplied.add(scope);
+    if (readPendingChanges().some(change => change.scope === scope)) {
+      activeSyncCloudWins.add(scope);
+    }
+  }
+}
+
+function renderPendingSyncBubble() {
+  const bubble = document.getElementById("pending-sync-bubble");
+  if (!bubble) return;
+  if (!token) {
+    bubble.hidden = true;
+    return;
+  }
+  let changes;
+  try {
+    changes = readPendingChanges();
+  } catch (error) {
+    console.error("Failed to read pending changes:", error);
+    bubble.hidden = false;
+    bubble.textContent = currentLang === "zh" ? "待同步记录无法读取" : "Cannot read pending changes";
+    bubble.title = currentLang === "zh" ? "待同步记录无法读取" : "Cannot read pending sync record";
+    bubble.setAttribute("aria-label", bubble.title);
+    positionPendingSyncBubble();
+    return;
+  }
+  const interrupted = localStorage.getItem(syncGuardKey);
+  bubble.hidden = !changes.length && !interrupted;
+  bubble.textContent = currentLang === "zh"
+    ? `${changes.length} 条改动未上传${interrupted ? " · 同步暂停" : ""}`
+    : `${changes.length} unsynced ${changes.length === 1 ? "change" : "changes"}${interrupted ? " · Sync paused" : ""}`;
+  bubble.title = bubble.textContent;
+  bubble.setAttribute("aria-label", bubble.title);
+  positionPendingSyncBubble();
+}
+
+function positionPendingSyncBubble() {
+  const bubble = document.getElementById("pending-sync-bubble");
+  if (!bubble || bubble.hidden) return;
+  const position = localStorage.getItem("ledger-pending-bubble-position-v1");
+  if (!position) return;
+  try {
+    const saved = JSON.parse(position);
+    if ((saved.side !== "left" && saved.side !== "right") || !Number.isFinite(saved.top)) {
+      throw new Error("Invalid sync bubble position");
+    }
+    bubble.style.left = saved.side === "left" ? "10px" : `${Math.max(0, window.innerWidth - bubble.offsetWidth - 10)}px`;
+    bubble.style.top = `${Math.max(0, Math.min(window.innerHeight - bubble.offsetHeight, saved.top))}px`;
+    bubble.style.right = "auto";
+  } catch (error) {
+    console.error("Failed to restore sync bubble position:", error);
+  }
+}
+
+function openPendingSyncDetails() {
+  let changes;
+  try {
+    changes = readPendingChanges();
+  } catch (error) {
+    console.error("Failed to read pending changes:", error);
+    showStatusMessage(currentLang === "zh" ? "无法读取待同步记录，请检查浏览器存储。" : "Cannot read pending sync records. Check browser storage.", "error", 8000);
+    return;
+  }
+  const zh = currentLang === "zh";
+  const interrupted = !!localStorage.getItem(syncGuardKey);
+  showPopupWindow({
+    title: zh ? `${changes.length} 项改动待同步` : `${changes.length} pending changes`,
+    message: `<p class="pending-sync-warning"></p><ul class="pending-sync-list"></ul><p class="pending-sync-error"></p>`,
+    buttons: [
+      { text: zh ? "关闭" : "Close", primary: true },
+      { text: interrupted ? (zh ? "检查后重试" : "Retry after checking") : (zh ? "同步" : "Sync"),
+        onClick: () => { void runTrackedSync(true); } }
+    ],
+    onOutsideClick: overlay => overlay.remove()
+  });
+  const popups = document.querySelectorAll(".glass-popup-overlay");
+  const popup = popups[popups.length - 1];
+  popup.querySelector(".glass-popup-window").classList.add("pending-sync-window");
+  popup.querySelector(".pending-sync-warning").textContent = zh
+    ? "同步以整份数据为单位，不能逐项合并；云端和本地较新的版本可能覆盖另一份。"
+    : "Sync works on whole files, not individual changes. A newer cloud or local version may overwrite the other.";
+  const list = popup.querySelector(".pending-sync-list");
+  changes.forEach(change => {
+    const item = document.createElement("li");
+    const repoId = change.scope === "grocery" ? change.repoId : change.scope;
+    const repo = selectedRepos?.ledgerRepos?.find(r => String(r.id) === repoId);
+    const scope = change.scope === "personal" ? (zh ? "个人设置" : "Personal settings")
+      : change.scope === "grocery" ? `${zh ? "购物搜索" : "Grocery search"} (${repo?.name || repoId})`
+      : (repo?.name || change.scope);
+    item.textContent = `${scope}: ${zh ? change.zh : change.en}`;
+    list.appendChild(item);
+  });
+  if (interrupted) {
+    popup.querySelector(".pending-sync-error").textContent = zh
+      ? "上次同步未能确认完成，云端可能只更新了一部分。自动同步已暂停；请先检查并备份本地和云端数据，再决定是否重试。"
+      : "The last sync did not complete successfully; the cloud may be partially updated. Automatic sync is paused. Check and back up both versions before retrying.";
+  }
+}
+
+function initializePendingSyncBubble() {
+  const bubble = document.getElementById("pending-sync-bubble");
+  let left = 0;
+  let top = 0;
+  attachMobileGesture(bubble, {
+    enableClick: true,
+    dragMode: "immediate",
+    dragDirection: "any",
+    mouseDrag: true,
+    onClick: openPendingSyncDetails,
+    onDragStart: (event, el) => {
+      const rect = el.getBoundingClientRect();
+      left = rect.left;
+      top = rect.top;
+    },
+    onDragMove: (event, el, startX, startY) => {
+      const point = event.touches ? event.touches[0] : event;
+      el.style.left = `${Math.max(0, Math.min(window.innerWidth - el.offsetWidth, left + point.clientX - startX))}px`;
+      el.style.top = `${Math.max(0, Math.min(window.innerHeight - el.offsetHeight, top + point.clientY - startY))}px`;
+      el.style.right = "auto";
+    },
+    onDragEnd: (event, el) => {
+      const rect = el.getBoundingClientRect();
+      const side = rect.left + rect.width / 2 < window.innerWidth / 2 ? "left" : "right";
+      el.style.top = `${Math.max(0, Math.min(window.innerHeight - rect.height, rect.top))}px`;
+      localStorage.setItem("ledger-pending-bubble-position-v1", JSON.stringify({ side, top: parseFloat(el.style.top) }));
+      positionPendingSyncBubble();
+    }
+  });
+  window.addEventListener("resize", positionPendingSyncBubble);
+  window.addEventListener("storage", event => {
+    if (event.key === pendingSyncKey || event.key === syncGuardKey) {
+      renderPendingSyncBubble();
+      if (event.key === syncGuardKey && event.newValue && !pendingSyncBusy) {
+        showStatusMessage(currentLang === "zh"
+          ? "另一个页面正在同步或同步中断，请先检查同步状态。"
+          : "Another tab is syncing or sync was interrupted. Check sync status first.", "error", 8000);
+      }
+    }
+  });
+  renderPendingSyncBubble();
+}
+
+async function runTrackedSync(manual = false, lockHeld = false) {
+  if (pendingSyncBusy) return;
+  if (!token || !selectedRepos?.personalSettingsRepo) {
+    if (manual) showStatusMessage(currentLang === "zh" ? "请先登录并选择同步仓库。" : "Sign in and select a sync repository first.", "error", 8000);
+    return;
+  }
+  if (!lockHeld && navigator.locks) {
+    pendingSyncBusy = true;
+    try {
+      return await navigator.locks.request("ledger-smart-sync", { ifAvailable: true }, async lock => {
+        pendingSyncBusy = false;
+        if (!lock) {
+          showStatusMessage(currentLang === "zh" ? "另一个页面正在同步，请稍候并刷新本页面。" : "Another tab is syncing. Wait, then refresh this page.", "error", 8000);
+          return false;
+        }
+        return runTrackedSync(manual, true);
+      });
+    } catch (error) {
+      console.error("Could not acquire sync lock:", error);
+      showStatusMessage(currentLang === "zh" ? "无法开始同步，请检查浏览器状态。" : "Could not start sync. Check your browser.", "error", 8000);
+      return;
+    } finally {
+      pendingSyncBusy = false;
+    }
+  }
+  const interrupted = localStorage.getItem(syncGuardKey);
+  if (interrupted) {
+    renderPendingSyncBubble();
+    if (!manual) return;
+    if (!confirm(currentLang === "zh"
+      ? "上次同步可能只更新了部分云端文件。请先备份本地和云端数据；重试仍可能覆盖其中一份。确认继续？"
+      : "The previous sync may have partially updated cloud files. Back up both versions first; retrying may overwrite one. Continue?")) return;
+  }
+  let snapshot;
+  try {
+    snapshot = readPendingChanges();
+  } catch (error) {
+    console.error("Cannot sync without pending change records:", error);
+    showStatusMessage(currentLang === "zh" ? "待同步记录无法读取，已暂停同步。" : "Pending records cannot be read; sync is paused.", "error", 8000);
+    return;
+  }
+  pendingSyncBusy = true;
+  activeSyncChangeIds = JSON.stringify(snapshot.map(change => change.id));
+  activeSyncCloudWins = new Set();
+  activeSyncCloudApplied = new Set();
+  const blocker = document.createElement("div");
+  blocker.className = "sync-interaction-blocker";
+  document.body.appendChild(blocker);
+  try {
+    localStorage.setItem(syncGuardKey, "1");
+    renderPendingSyncBubble();
+    const result = await smartSync(selectedRepos, token);
+    if (offline) throw new Error("GitHub is offline");
+    const groceryChange = snapshot.find(change => change.scope === "grocery");
+    const groceryRepo = groceryChange
+      ? selectedRepos.ledgerRepos.find(repo => String(repo.id) === groceryChange.repoId)
+      : selectedRepos.activeLedgerRepo;
+    if (groceryRepo && !groceryRepo.skipSync) {
+      const data = await syncGroceryWithCloud(groceryRepo, !!groceryChange);
+      if (data) {
+        result.add("grocery");
+        if (refreshGrocerySearchData) refreshGrocerySearchData(data);
+      }
+    }
+    assertSyncChangesUnchanged();
+    if (activeSyncCloudWins.size) {
+      alert(currentLang === "zh"
+        ? "同步使用了云端版本，相关本地待上传改动已被云端整份数据覆盖。请保存其他草稿后刷新页面查看。"
+        : "Sync used the cloud version, overwriting the corresponding pending local changes. Save other drafts before refreshing.");
+    } else if (manual && activeSyncCloudApplied.size) {
+      alert(currentLang === "zh"
+        ? "已载入云端更新。请先保存未完成的草稿，再刷新页面查看最新数据。"
+        : "Cloud updates were loaded. Save unfinished drafts before refreshing to see the latest data.");
+    }
+    const ids = new Set(snapshot.filter(change => result.has(change.scope)).map(change => change.id));
+    const remaining = readPendingChanges().filter(change => !ids.has(change.id));
+    localStorage.setItem(pendingSyncKey, JSON.stringify(remaining));
+    localStorage.removeItem(syncGuardKey);
+    if (manual) {
+      showStatusMessage(remaining.length
+        ? (currentLang === "zh" ? `仍有 ${remaining.length} 项改动未同步。` : `${remaining.length} changes remain unsynced.`)
+        : (currentLang === "zh" ? "同步完成。" : "Sync completed."), remaining.length ? "info" : "success", 6000);
+    } else if (snapshot.length) {
+      showStatusMessage(currentLang === "zh"
+        ? "已按现有规则同步；较新的整份数据可能覆盖了另一份。"
+        : "Synced using the existing rules; a newer whole-file version may have overwritten the other.", "info", 8000);
+    }
+    return true;
+  } catch (error) {
+    console.error("Sync interrupted:", error);
+    if (activeSyncCloudWins.size) {
+      alert(currentLang === "zh"
+        ? "同步中断前，部分本地待上传改动可能已被云端数据覆盖。请检查本地和云端数据及备份。"
+        : "Before sync was interrupted, cloud data may have overwritten pending local changes. Check both versions and your backups.");
+    }
+    showStatusMessage(currentLang === "zh"
+      ? "同步未完成，自动同步已暂停；请点击悬浮提示查看。"
+      : "Sync did not finish. Automatic sync is paused; open the sync bubble for details.", "error", 10000);
+  } finally {
+    pendingSyncBusy = false;
+    activeSyncChangeIds = null;
+    activeSyncCloudWins = null;
+    activeSyncCloudApplied = null;
+    blocker.remove();
+    updateSyncProgress(0, true);
+    renderPendingSyncBubble();
+  }
+}
+
 async function smartSync(selectedRepos, token, options = {}) {
 
+  const syncedScopes = new Set();
   const push = options.push ?? false;
   const syncPersonalSettings = options.syncPersonalSettings ?? false;
   const syncHomeImages = options.syncHomeImages ?? false;
@@ -1019,6 +1323,7 @@ async function smartSync(selectedRepos, token, options = {}) {
 
       showOfflineBanner("GitHub sync failed: " + err);
       offline = true;
+      throw err;
     }
 
     completed++;
@@ -1064,6 +1369,8 @@ async function smartSync(selectedRepos, token, options = {}) {
 
           } else {
             console.log(`[${repoName}] cloud newer or identical → using cloud`);
+            assertSyncChangesUnchanged();
+            markCloudOverwrite("personal", JSON.stringify(local) !== JSON.stringify(cloud));
             await saveLocalJsonData("ledger-personal-settings.json", cloud);
 
             const cloudImages = cloud.homeImages || [];
@@ -1124,6 +1431,8 @@ async function smartSync(selectedRepos, token, options = {}) {
           if (useCloud) {
             console.log(`[${repoName}] User chose cloud → overwrite local`);
 
+            assertSyncChangesUnchanged();
+            markCloudOverwrite("personal", JSON.stringify(local) !== JSON.stringify(cloud));
             await saveLocalJsonData("ledger-personal-settings.json", cloud);
 
             const cloudImages = cloud.homeImages || [];
@@ -1142,6 +1451,7 @@ async function smartSync(selectedRepos, token, options = {}) {
         }
       }
 
+      syncedScopes.add("personal");
       completed++;
       updateSyncProgress(Math.round((completed / total) * 100));
     }
@@ -1177,9 +1487,7 @@ async function smartSync(selectedRepos, token, options = {}) {
       if (token && !offline) {
         const remoteSettings = await githubReadJson(repoName, "ledger-settings.json", token);
 
-        // githubReadJson returns:
-        // - null  → no file / empty / invalid
-        // - object → valid JSON
+        // A missing file is distinct from a failed or invalid response.
         if (remoteSettings) {
           repoHasData = true;
         } else {
@@ -1210,8 +1518,9 @@ async function smartSync(selectedRepos, token, options = {}) {
         // ------------------------------------------------------------
         if (!repoHasData) {
 
-          if (!(await get("isNewLedger"))) { // show popup message if not confirmed yet. 
-            showPopupWindow({
+          let uploadConfirmed = await get("isNewLedger");
+          if (!uploadConfirmed) {
+            uploadConfirmed = await new Promise(resolve => showPopupWindow({
               title: currentLang === "en" ? "Upload Local Data?" : "上传本地数据？",
               message:
                 currentLang === "en"
@@ -1221,21 +1530,18 @@ async function smartSync(selectedRepos, token, options = {}) {
                 {
                   text: currentLang === "en" ? "Cancel" : "取消",
                   primary: true,
-                  onClick: () => { }
+                  onClick: () => resolve(false)
                 },
                 {
                   text: currentLang === "en" ? "Upload" : "上传",
-                  onClick: async () => {
-                    await set("isNewLedger", true);
-                    await smartSync(selectedRepos, token);
-                  }
+                  onClick: () => resolve(true)
                 }
               ],
               onOutsideClick: (overlay) => {} // do nothing
-            });
+            }));
           }
 
-          if (await get("isNewLedger")) {
+          if (uploadConfirmed) {
             console.log(`[${repoName}] Only local has data → pushing all entries`);
 
             await githubUploadFile(repoName, "ledger-data.json", localLedgerData, token);
@@ -1247,6 +1553,9 @@ async function smartSync(selectedRepos, token, options = {}) {
 
             localLogMap[repoId] = [];
             lastSyncedMap[repoId] = Date.now();
+            await saveLocalJsonData("localLogMap.json", localLogMap);
+            await saveLocalJsonData("lastSyncedMap.json", lastSyncedMap);
+            syncedScopes.add(String(repoId));
           }
 
           await del("isNewLedger");
@@ -1267,6 +1576,9 @@ async function smartSync(selectedRepos, token, options = {}) {
             console.log(`[${repoName}] Only repo has data → pulling all entries`);
 
             const cloudLedgerData = await githubReadJson(repoName, `ledger-data.json`, token);
+            if (!cloudLedgerData) throw new Error(`Missing ledger data in ${repoName}`);
+            assertSyncChangesUnchanged();
+            markCloudOverwrite(String(repoId), JSON.stringify(localLedgerData) !== JSON.stringify(cloudLedgerData) || JSON.stringify(settingsMap[repoId]) !== JSON.stringify(remoteSettings));
             localLedgerDataMap[repoId] = cloudLedgerData;
 
             settingsMap[repoId] = remoteSettings;
@@ -1275,6 +1587,10 @@ async function smartSync(selectedRepos, token, options = {}) {
 
             localLogMap[repoId] = [];
             lastSyncedMap[repoId] = Date.now();
+            await saveLocalJsonData("localLedgerDataMap.json", localLedgerDataMap);
+            await saveLocalJsonData("localLogMap.json", localLogMap);
+            await saveLocalJsonData("lastSyncedMap.json", lastSyncedMap);
+            syncedScopes.add(String(repoId));
 
             completed++;
             updateSyncProgress(Math.round((completed / total) * 100));
@@ -1287,6 +1603,7 @@ async function smartSync(selectedRepos, token, options = {}) {
             console.log(`[${repoName}] Both sides have data → merging`);
 
             const cloudLedgerData = await githubReadJson(repoName, `ledger-data.json`, token);
+            if (!cloudLedgerData) throw new Error(`Missing ledger data in ${repoName}`);
 
             let localSettings = settingsMap[repoId];
 
@@ -1299,6 +1616,8 @@ async function smartSync(selectedRepos, token, options = {}) {
             // If identical → no popup needed
             if ((remoteSettings.createdAt > localSettings.createdAt) || (sameCreated && (remoteSettings.updatedAt >= localSettings.updatedAt))) {
               console.log(`[${repoName}] Cloud newer or identical → using cloud`);
+              assertSyncChangesUnchanged();
+              markCloudOverwrite(String(repoId), JSON.stringify(localLedgerData) !== JSON.stringify(cloudLedgerData) || JSON.stringify(localSettings) !== JSON.stringify(remoteSettings));
               localLedgerDataMap[repoId] = cloudLedgerData;
               settingsMap[repoId] = remoteSettings;
               await saveLocalJsonData("ledger-settings.json", settingsMap);
@@ -1360,6 +1679,8 @@ async function smartSync(selectedRepos, token, options = {}) {
 
               if (useCloud) {
                 console.log(`[${repoName}] User chose cloud → overwrite local`);
+                assertSyncChangesUnchanged();
+                markCloudOverwrite(String(repoId), JSON.stringify(localLedgerData) !== JSON.stringify(cloudLedgerData) || JSON.stringify(localSettings) !== JSON.stringify(remoteSettings));
                 localLedgerDataMap[repoId] = cloudLedgerData;
                 settingsMap[repoId] = remoteSettings;
                 await saveLocalJsonData("ledger-settings.json", settingsMap);
@@ -1406,7 +1727,11 @@ async function smartSync(selectedRepos, token, options = {}) {
     await saveLocalJsonData("localLedgerDataMap.json", localLedgerDataMap);
     await saveLocalJsonData("localLogMap.json", localLogMap);
     await saveLocalJsonData("lastSyncedMap.json", lastSyncedMap);
+    if (token && !offline && (!push || (syncLedgerData && repo.id == repoId))) {
+      syncedScopes.add(String(repo.id));
+    }
   }
+  return syncedScopes;
 }
 
 async function githubListFiles(repoName, path, token) {
@@ -1427,24 +1752,24 @@ async function githubReadJson(repoName, path, token) {
     headers: { Authorization: `token ${token}` }
   });
 
-  if (!res.ok) return null; // file missing
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`GitHub read failed (${res.status}): ${repoName}/${path}`);
 
   const data = await res.json();
+  assertSyncChangesUnchanged();
 
   // GitHub may return undefined or empty content
   const decoded = decodeBase64Utf8(data.content || "");
 
-  // ✔ Empty file → return null (or {} if you prefer)
-  if (!decoded.trim()) {
-    return null;
-  }
+  // An existing but empty or invalid file must not be treated as missing.
+  if (!decoded.trim()) throw new Error(`Empty GitHub JSON: ${repoName}/${path}`);
 
   // ✔ Safe JSON parse
   try {
     return JSON.parse(decoded);
   } catch (e) {
     // File exists but contains invalid JSON
-    return null;
+    throw new Error(`Invalid GitHub JSON: ${repoName}/${path}`, { cause: e });
   }
 }
 
@@ -1475,7 +1800,7 @@ async function downloadFileFromGitHub(repoName, path, token) {
     headers: { Authorization: `token ${token}` }
   });
 
-  if (!res.ok) return null;
+  if (!res.ok) throw new Error(`GitHub download failed (${res.status}): ${repoName}/${path}`);
 
   const data = await res.json();
 
@@ -1524,6 +1849,8 @@ async function githubUploadFile(repoName, path, data, token, message = null) {
   if (getRes.ok) {
     const existing = await getRes.json();
     sha = existing.sha;
+  } else if (getRes.status !== 404) {
+    throw new Error(`GitHub read before upload failed (${getRes.status}): ${repoName}/${path}`);
   }
 
   // Upload
@@ -1533,6 +1860,7 @@ async function githubUploadFile(repoName, path, data, token, message = null) {
     ...(sha ? { sha } : {})
   };
 
+  assertSyncChangesUnchanged();
   const putRes = await fetch(url, {
     method: "PUT",
     headers: { Authorization: `token ${token}` },
@@ -1540,8 +1868,9 @@ async function githubUploadFile(repoName, path, data, token, message = null) {
   });
 
   if (!putRes.ok) {
-    console.error("GitHub upload failed:", await putRes.text());
+    throw new Error(`GitHub upload failed (${putRes.status}): ${repoName}/${path}`);
   }
+  assertSyncChangesUnchanged();
 }
 
 async function blobToBase64(blob) {
@@ -1916,6 +2245,8 @@ async function init() {
     }
   }
 
+  initializePendingSyncBubble();
+
   // UI updates
   document.getElementById("home-nav").style.display = "flex";
 
@@ -1941,7 +2272,7 @@ async function init() {
       await saveLocalJsonData("ledger-personal-settings.json", settings);
       baseCurrency = currencySelect.value;
       exchangeRateRequest = null;
-      await smartSync(selectedRepos, token, { push: true, syncPersonalSettings: true });
+      queueSyncChange({ syncPersonalSettings: true }, `更改本位币：${baseCurrency}`, `Changed base currency: ${baseCurrency}`);
       updateExchangeRateStatus();
       void getExchangeRates(baseCurrency);
     } catch (error) {
@@ -1956,6 +2287,7 @@ async function init() {
     currentLang = personal.language;
     setLanguage(currentLang, false); // do not sync to cloud
   }
+  renderPendingSyncBubble();
   void getExchangeRates(baseCurrency);
 
   if (isMobileBrowser()) {
@@ -1981,24 +2313,31 @@ async function init() {
   showPage("home", "Xiaoxin's Ledger App");
 
   let user;
+  let ledgerRepos;
 
   // retrieve github data after page is shown
   if (token) {
-    const res = await fetch("https://api.github.com/user", {
-      headers: { Authorization: `token ${token}` }
-    });
+    try {
+      const res = await fetch("https://api.github.com/user", {
+        headers: { Authorization: `token ${token}` }
+      });
+      if (!res.ok) throw new Error(`GitHub user request failed (${res.status})`);
+      user = await res.json();
+      if (!user.login) throw new Error("GitHub returned an invalid user");
 
-    if (!res.ok) {
+      const repoResponse = await fetch("https://api.github.com/user/repos?visibility=private", {
+        headers: { Authorization: `token ${token}` }
+      });
+      if (!repoResponse.ok) throw new Error(`GitHub repository request failed (${repoResponse.status})`);
+      const repos = await repoResponse.json();
+      if (!Array.isArray(repos)) throw new Error("GitHub returned an invalid repository list");
+      ledgerRepos = repos.filter(r => r.permissions?.push);
+    } catch (error) {
+      console.error("GitHub startup check failed:", error);
       offline = true;
-      showOfflineBanner("GitHub error: " + res.status);
-      return;
-    }
-
-    user = await res.json();
-
-    if (!user.login) {
-      offline = true;
-      showOfflineBanner("GitHub returned invalid user object");
+      showOfflineBanner(currentLang === "zh"
+        ? "无法连接 GitHub，未上传的改动仍保存在本地。"
+        : "Cannot connect to GitHub. Unsynced changes remain on this device.");
       return;
     }
 
@@ -2009,14 +2348,6 @@ async function init() {
   if (token && !offline) {
     window.currentUserLogin = user.login;
     window.currentUserId = user.id;
-
-    // Get all private repos
-    const repos = await fetch("https://api.github.com/user/repos?visibility=private", {
-      headers: { Authorization: `token ${token}` }
-    }).then(r => r.json());
-
-    // Filter ledger repos (any repo user can push to)
-    const ledgerRepos = repos.filter(r => r.permissions.push);
 
     function validateLocalSelectedRepos(ledgerRepos) {
       const incompatible = [];
@@ -2060,16 +2391,21 @@ async function init() {
   }
 
   // Load ALL ledger DBs
-  await smartSync(selectedRepos, token); // this second smart sync actually merges with the cloud data
+  let startupSyncFinished = true;
+  if (token) {
+    startupSyncFinished = await runTrackedSync();
+  } else {
+    await smartSync(selectedRepos, token);
+  }
 
-  for (const repo of selectedRepos.ledgerRepos) {
+  for (const repo of startupSyncFinished && !localStorage.getItem(syncGuardKey) ? selectedRepos.ledgerRepos : []) {
     if (!settingsMap[repo.id]?.accounts || !localLedgerDataMap[repo.id]) continue;
     const result = migrateTransactionAccountIds(repo.id);
     if (result.changed || result.accountsChanged) {
       settingsMap[repo.id].updatedAt = Math.max(Date.now(), (settingsMap[repo.id].updatedAt || 0) + 1);
       await saveLocalJsonData("ledger-settings.json", settingsMap);
       await saveLocalJsonData("localLedgerDataMap.json", localLedgerDataMap);
-      await smartSync(selectedRepos, token, { push: true, syncLedgerData: true, repoId: repo.id });
+      queueSyncChange({ repoId: repo.id }, "更新账目中的账户 ID", "Updated account IDs in entries");
       if (result.generatedIds.some(id => !findAccountById(repo.id, id)) ||
           result.links.some(({ entryKey, field, id }) => localLedgerDataMap[repo.id]?.[entryKey]?.[field] !== id)) {
         console.error("Transaction account ID migration was overwritten during sync", repo.id);
@@ -2188,7 +2524,17 @@ async function requestNotificationPermission() {
 // }
 
 async function logout() {
+  let pendingChanges;
+  try {
+    pendingChanges = readPendingChanges();
+  } catch (error) {
+    console.error("Cannot preserve pending changes when logging out:", error);
+    showStatusMessage(currentLang === "zh" ? "无法读取待同步记录，已取消退出登录。" : "Cannot read pending changes; logout was cancelled.", "error", 8000);
+    return;
+  }
   await deleteLocalJsonData("github_token.json");
+  token = null;
+  renderPendingSyncBubble();
   await deleteLocalJsonData("selectedRepos.json");
 
   let ledgerRepos = [];
@@ -2205,6 +2551,10 @@ async function logout() {
       renameKey(localLogMap, oldIds[0], newId);
       renameKey(lastSyncedMap, oldIds[0], newId);
       renameKey(settingsMap, oldIds[0], newId);
+      pendingChanges.forEach(change => {
+        if (change.scope === oldIds[0]) change.scope = newId;
+        if (change.scope === "grocery" && change.repoId === oldIds[0]) change.repoId = newId;
+      });
 
       ledgerRepos = [
         { id: newId, name: "Local Ledger", ownerId: newId }
@@ -2219,6 +2569,10 @@ async function logout() {
         renameKey(localLogMap, oldId, newId);
         renameKey(lastSyncedMap, oldId, newId);
         renameKey(settingsMap, oldId, newId);
+        pendingChanges.forEach(change => {
+          if (change.scope === oldId) change.scope = newId;
+          if (change.scope === "grocery" && change.repoId === oldId) change.repoId = newId;
+        });
       });
 
       ledgerRepos = oldIds.map((_, index) => ({
@@ -2233,11 +2587,18 @@ async function logout() {
   await saveLocalJsonData("localLogMap.json", localLogMap);
   await saveLocalJsonData("lastSyncedMap.json", lastSyncedMap);
   await saveLocalJsonData("ledger-settings.json", settingsMap);
-
   await saveLocalJsonData("selectedRepos.json", {
     ledgerRepos,
     activeLedgerRepo: ledgerRepos[0]
   });
+
+  try {
+    localStorage.setItem(pendingSyncKey, JSON.stringify(pendingChanges));
+  } catch (error) {
+    console.error("Failed to update pending changes after logout:", error);
+    showStatusMessage(currentLang === "zh" ? "已退出登录，但无法更新待同步记录，请检查浏览器存储。" : "Logged out, but pending changes could not be updated. Check browser storage.", "error", 8000);
+    return;
+  }
 
   window.location.href = "/";
 }
@@ -2993,13 +3354,7 @@ function vibrate(ms) {
 }
 
 function switchTab(index, mode = 'manual') {
-  let subWorkspace = null;
-
-  if (latestPage.includes("create")) { // when creating an entry
-    subWorkspace = workspace.create;
-  } else {
-    subWorkspace = workspace.transactions[latestOptions.transactionId];
-  }
+  const subWorkspace = getRenderedTransactionWorkspace();
 
   const inputType = transactionTypes[index];
   subWorkspace.inputTypeIndex = index;
@@ -3122,9 +3477,9 @@ function switchTab(index, mode = 'manual') {
   subWorkspace.inputTransactionTimeRaw.min = Number(min);
   subWorkspace.inputTransactionTimeRaw.ss = Number(ss);
 
-  const dateObj = new Date(yyyy, mm - 1, dd, hh, min); // must use numbers
+  const dateObj = makeLocalDate(yyyy, mm, dd, hh, min, subWorkspace.inputTransactionTimeRaw.ss);
   const prefix = getDatePrefix(dateObj);
-  datetimeEl.textContent = `${prefix}${yyyy}-${String(mm).padStart(2, "0")}-${String(dd).padStart(2, "0")} ${String(hh).padStart(2, "0")}:${String(min).padStart(2, "0")}`;
+  datetimeEl.textContent = `${prefix}${String(yyyy).padStart(4, "0")}-${String(mm).padStart(2, "0")}-${String(dd).padStart(2, "0")} ${String(hh).padStart(2, "0")}:${String(min).padStart(2, "0")}`;
 
   // subject
   if (["expense", "income"].includes(inputType)) {
@@ -3217,13 +3572,7 @@ wrapper.addEventListener("touchstart", e => {
 wrapper.addEventListener("touchend", e => {
   if (e.target.closest("input, textarea, [contenteditable]")) return;
 
-  let subWorkspace;
-
-  if (latestPage.includes("create")) { // when creating an entry
-    subWorkspace = workspace.create;
-  } else {
-    subWorkspace = workspace.transactions[latestOptions.transactionId];
-  }
+  const subWorkspace = getRenderedTransactionWorkspace();
 
   const inputType = subWorkspace.inputType;
   const inputTypeIndex = transactionTypes.indexOf(inputType);
@@ -3266,13 +3615,7 @@ document.querySelectorAll(".tag-input-container").forEach(container => {
 
     if (text.length === 0) return;
 
-    let subWorkspace = null;
-
-    if (latestPage.includes("create")) { // when creating an entry
-      subWorkspace = workspace.create;
-    } else {
-      subWorkspace = workspace.transactions[latestOptions.transactionId];
-    }
+    const subWorkspace = getRenderedTransactionWorkspace();
 
     const inputType = subWorkspace.inputType;
     const repoId = subWorkspace[inputType].repoId;
@@ -3310,13 +3653,7 @@ document.querySelectorAll(".tag-input-container").forEach(container => {
     const newTag = input.value.trim();
     if (!newTag) return;
 
-    let subWorkspace = null;
-
-    if (latestPage.includes("create")) { // when creating an entry
-      subWorkspace = workspace.create;
-    } else {
-      subWorkspace = workspace.transactions[latestOptions.transactionId];
-    }
+    const subWorkspace = getRenderedTransactionWorkspace();
 
     if (!Array.isArray(subWorkspace.tags)) {
       subWorkspace.tags = [];
@@ -3388,8 +3725,16 @@ let saveTimer = null;
 function autoSave() {
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
+    saveTimer = null;
     saveItemsNotesToWorkspace();
   }, 150);
+}
+
+function flushAutoSave() {
+  if (saveTimer === null) return;
+  clearTimeout(saveTimer);
+  saveTimer = null;
+  saveItemsNotesToWorkspace();
 }
 
 // Loop through each merchant input container
@@ -3406,13 +3751,7 @@ document.querySelectorAll(".merchant-input-container").forEach(container => {
 
     if (text.length === 0) return;
 
-    let subWorkspace = null;
-
-    if (latestPage.includes("create")) { // when creating an entry
-      subWorkspace = workspace.create;
-    } else {
-      subWorkspace = workspace.transactions[latestOptions.transactionId];
-    }
+    const subWorkspace = getRenderedTransactionWorkspace();
 
     const inputType = subWorkspace.inputType;
     const repoId = subWorkspace[inputType].repoId;
@@ -3539,9 +3878,7 @@ function createItemRow(nameValue = "", unitValue = "", priceValue = "") {
 }
 
 function saveItemsNotesToWorkspace() {
-  let subWorkspace = latestPage.includes("create")
-    ? workspace.create
-    : workspace.transactions[latestOptions.transactionId];
+  const subWorkspace = getRenderedTransactionWorkspace();
 
   let index = subWorkspace.inputTypeIndex;
   const inputType = transactionTypes[index];
@@ -3687,13 +4024,23 @@ function splitIntoParts(entriesThisYear) {
 
 // --- Ledger add entry ---
 async function saveEntry() {
+  flushAutoSave();
   const t = translations[currentLang];
+  const editorEntry = [...historyStack].reverse().find(([name]) =>
+    getStackPageElement(name) === document.getElementById("transaction-page"));
+  const editorPage = editorEntry?.[0];
+  const editorOptions = editorEntry?.[2];
+  const editorId = editorEntry?.[4];
 
   let ws = null;
-  if (latestPage.includes("create")) {
+  if (editorPage?.includes("create")) {
     ws = workspace.create;
-  } else if (latestPage.includes("transaction")) {
-    ws = workspace.transactions[latestOptions.transactionId];
+  } else if (editorPage === "transaction") {
+    ws = workspace.transactions[editorOptions?.transactionId];
+  }
+  if (!ws) {
+    showStatusMessage(currentLang === "zh" ? "账单页面已失效，请重新打开后保存。" : "The transaction is no longer available. Reopen it before saving.", "error");
+    return;
   }
 
   const inputType = ws.inputType;
@@ -3740,7 +4087,7 @@ async function saveEntry() {
   // -----------------------------
   // Generate entryId inline
   // -----------------------------
-  if (latestPage.includes("create")) {
+  if (editorPage.includes("create")) {
     entryId =
       ws.inputTransactionTime.replace(/[- :]/g, "") +
       Math.floor(Math.random() * 1_000_000)
@@ -3918,18 +4265,29 @@ async function saveEntry() {
 
     // Persist
     await saveLocalJsonData("ledger-settings.json", settingsMap);
+    queueSyncChange({ repoId }, `${writeMode === "create" ? "新增" : "修改"}账目：${entryData.transactionTime} · ${entryData.amount}`, `${writeMode === "create" ? "Added" : "Edited"} entry: ${entryData.transactionTime} · ${entryData.amount}`);
+
     // -----------------------------
     // Cleanup workspace
     // -----------------------------
-    if (latestPage.includes("create")) {
+    if (editorPage.includes("create")) {
       delete workspace.create;
-    } else if (latestPage.includes("transaction")) {
-      delete workspace.transactions[latestOptions.transactionId];
+    } else {
+      delete workspace.transactions[editorOptions.transactionId];
     }
 
-    smartSync(selectedRepos, token, { push: true, syncLedgerData: true, repoId: repoId });
-
-    history.back();
+    const editorIndex = historyStack.findIndex(entry => entry[4] === editorId);
+    if (editorIndex !== -1) {
+      removedPageHistoryIds.add(editorId);
+      transactionRenderedHistoryId = null;
+      if (editorIndex === historyStack.length - 1) {
+        closeSelector();
+        history.back();
+      } else {
+        historyStack.splice(editorIndex, 1);
+        syncPageStackLayout();
+      }
+    }
 
   } catch (err) {
     console.error("Error saving transaction:", err);
@@ -4429,6 +4787,8 @@ function attachMobileGesture(el, {
   canDrag = null,
   longPressTime = 300,
   enableLongPressDelete = false,
+  mouseDrag = false,
+  passThroughClick = false,
 
   onClick,
   onDragStart,
@@ -4451,6 +4811,7 @@ function attachMobileGesture(el, {
 
   el.addEventListener("touchstart", e => {
     if (allowNativeControls && e.target.closest("summary, select, input, textarea, label, [contenteditable], .account-entries-grouping")) return;
+    if (dragMode === "longpress" && canDrag && !canDrag(e, el)) return;
     const t = e.touches[0];
     startX = t.clientX;
     startY = t.clientY;
@@ -4480,6 +4841,7 @@ function attachMobileGesture(el, {
 
   el.addEventListener("touchmove", e => {
     if (allowNativeControls && e.target.closest("summary, select, input, textarea, label, [contenteditable], .account-entries-grouping")) return;
+    if (dragMode === "immediate" && el.classList.contains("card-sort-source")) return;
     const t = e.touches[0];
     const dx = Math.abs(t.clientX - startX);
     const dy = Math.abs(t.clientY - startY);
@@ -4524,11 +4886,16 @@ function attachMobileGesture(el, {
       e.preventDefault();
       e.stopPropagation();
     }
-  });
+  }, { passive: false });
 
   el.addEventListener("touchend", e => {
     if (allowNativeControls && e.target.closest("summary, select, input, textarea, label, [contenteditable], .account-entries-grouping")) return;
     clearTimeout(longPressTimer);
+    if (dragMode === "immediate" && el.classList.contains("card-sort-source")) {
+      isDragging = false;
+      el._scrolling = false;
+      return;
+    }
     
     if (el._scrolling) {
       el._scrolling = false;
@@ -4542,6 +4909,10 @@ function attachMobileGesture(el, {
         isDragging = false;
         onDragEnd?.(e, el);
       }
+      if (didLongPress) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
       setTimeout(() => { didMove = false; didLongPress = false; }, 0);
       return;
     }
@@ -4553,10 +4924,65 @@ function attachMobileGesture(el, {
       e.stopPropagation();
       setTimeout(() => { tapHandled = false; }, 0);
     }
+  }, { passive: false });
+
+  el.addEventListener("touchcancel", e => {
+    clearTimeout(longPressTimer);
+    if (isDragging && mouseDrag) onDragEnd?.(e, el);
+    isDragging = false;
+    didLongPress = false;
+    didMove = false;
+    el._scrolling = false;
   });
+
+  if (mouseDrag) {
+    let mouseDown = false;
+    const move = e => {
+      if (!mouseDown) return;
+      if (!isDragging && Math.hypot(e.clientX - startX, e.clientY - startY) >= 8) {
+        isDragging = true;
+        didMove = true;
+        onDragStart?.(e, el, startX, startY);
+      }
+      if (isDragging) {
+        e.preventDefault();
+        onDragMove?.(e, el, startX, startY);
+      }
+    };
+    const end = e => {
+      if (!mouseDown) return;
+      mouseDown = false;
+      window.removeEventListener("mousemove", move);
+      window.removeEventListener("mouseup", end);
+      window.removeEventListener("blur", end);
+      if (isDragging) {
+        isDragging = false;
+        onDragEnd?.(e, el);
+        setTimeout(() => { didMove = false; }, 0);
+      }
+    };
+    el.addEventListener("mousedown", e => {
+      if (e.button !== 0 || (canDrag && !canDrag(e, el))) return;
+      startX = e.clientX;
+      startY = e.clientY;
+      didMove = false;
+      mouseDown = true;
+      window.addEventListener("mousemove", move);
+      window.addEventListener("mouseup", end);
+      window.addEventListener("blur", end);
+    });
+    el.addEventListener("dragstart", e => e.preventDefault());
+    el.addEventListener("click", e => {
+      if (didMove) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+      }
+    }, true);
+  }
 
   el.addEventListener("click", e => {
     if (allowNativeControls && e.target.closest("summary, select, input, textarea, label, [contenteditable], .account-entries-grouping")) return;
+    if (passThroughClick) return;
     e.preventDefault();
     e.stopPropagation();
     if (tapHandled) {
@@ -4570,10 +4996,214 @@ function attachMobileGesture(el, {
   });
 
   el.addEventListener("contextmenu", e => {
+    if (passThroughClick) return;
     if (allowNativeControls && !e.target.closest(".fe-entry-block")) return;
     e.preventDefault();
     e.stopPropagation();
     onRightClick?.(e, el);
+  });
+}
+
+let cardSortBusy = false;
+let cardSortActive = false;
+function attachCardSorting(card, {
+  list, selector, onDrop, onClick, canStart, allowInside = false,
+  getUnit = item => [item], getPlacement = null, getHighlight = null,
+  shrinkInside = true, previewInside = true, dragClass = null
+}) {
+  let preview = null;
+  let previewStyles = null;
+  let placeholders = [];
+  let sourceStyles = [];
+  let target = null;
+  let highlight = null;
+  let position = null;
+  let moved = false;
+  let offsetX = 0;
+  let offsetY = 0;
+  let pointerX = 0;
+  let pointerY = 0;
+  let scrollFrame = 0;
+
+  const clearTarget = () => {
+    if (highlight) highlight.element.classList.remove(...highlight.classes);
+    highlight = null;
+    target = null;
+  };
+  const updateTarget = () => {
+    const hit = document.elementFromPoint(pointerX, pointerY)?.closest(selector);
+    if (placeholders.some(item => {
+      const rect = item.getBoundingClientRect();
+      return pointerX >= rect.left && pointerX <= rect.right && pointerY >= rect.top && pointerY <= rect.bottom;
+    })) {
+      if (position === "inside" && !previewInside) {
+        clearTarget();
+        preview.style.transform = "none";
+      }
+      return;
+    }
+    clearTarget();
+    preview.style.transform = "none";
+    if (!hit || hit === card || card.contains(hit) || !list.contains(hit)) return;
+    target = hit;
+    const rect = target.getBoundingClientRect();
+    const x = (pointerX - rect.left) / rect.width;
+    const y = (pointerY - rect.top) / rect.height;
+    const canMoveInside = typeof allowInside === "function" ? allowInside(card, target) : allowInside;
+    let horizontal = false;
+    if (canMoveInside && x >= 0.2 && x <= 0.8 && y >= 0.25 && y <= 0.75) {
+      position = "inside";
+    } else {
+      const grid = getComputedStyle(list).display === "grid";
+      horizontal = grid && y >= 0.25 && y <= 0.75;
+      position = horizontal
+        ? (x < 0.5 ? "before" : "after")
+        : (y < 0.5 ? "before" : "after");
+    }
+    const targetUnit = getUnit(target);
+    const placement = getPlacement
+      ? getPlacement(card, target, position)
+      : { parent: targetUnit[0].parentNode, before: position === "before" ? targetUnit[0] : targetUnit[targetUnit.length - 1].nextSibling };
+    if (!placement || sourceStyles.some(({ node }) => node.contains(placement.parent))) {
+      clearTarget();
+      return;
+    }
+    highlight = getHighlight ? getHighlight(card, target, position) : {
+      element: target,
+      classes: position === "inside" ? ["card-sort-inside"] : [
+        "card-sort-target",
+        horizontal ? (position === "before" ? "card-sort-left" : "card-sort-right") : `card-sort-${position}`
+      ]
+    };
+    if (highlight) highlight.element.classList.add(...highlight.classes);
+    if (position === "inside" && shrinkInside) {
+      preview.style.transform = "scale(0.8)";
+    }
+    if (position !== "inside" || (getPlacement && previewInside)) {
+      placeholders.forEach(item => placement.parent.insertBefore(item, placement.before));
+    }
+  };
+  const autoScroll = () => {
+    scrollFrame = 0;
+    const scroll = list.closest(".scroll");
+    if (!preview || !moved || !scroll) return;
+    const rect = scroll.getBoundingClientRect();
+    const direction = pointerY < rect.top + 40 ? -1 : pointerY > rect.bottom - 40 ? 1 : 0;
+    if (!direction) return;
+    const previous = scroll.scrollTop;
+    scroll.scrollTop += direction * 12;
+    if (scroll.scrollTop !== previous) {
+      updateTarget();
+      scrollFrame = requestAnimationFrame(autoScroll);
+    }
+  };
+  attachMobileGesture(card, {
+    dragMode: "longpress",
+    mouseDrag: true,
+    enableClick: !!onClick,
+    passThroughClick: !onClick,
+    canDrag: e => !cardSortBusy && !cardSortActive && (!canStart || canStart(e)),
+    onClick,
+    onDragStart: (e, el, x, y) => {
+      if (cardSortActive || cardSortBusy) return;
+      cardSortActive = true;
+      moved = false;
+      const rect = card.getBoundingClientRect();
+      offsetX = x - rect.left;
+      offsetY = y - rect.top;
+      preview = card.cloneNode(true);
+      preview.removeAttribute("id");
+      preview.querySelectorAll("[id]").forEach(node => node.removeAttribute("id"));
+      previewStyles = document.createElement("style");
+      const originals = [card, ...card.querySelectorAll("*")];
+      const copies = [preview, ...preview.querySelectorAll("*")];
+      const pseudoRules = [];
+      originals.forEach((original, index) => {
+        const copy = copies[index];
+        const style = getComputedStyle(original);
+        for (const property of style) copy.style.setProperty(property, style.getPropertyValue(property));
+        for (const pseudo of ["::before", "::after"]) {
+          const pseudoStyle = getComputedStyle(original, pseudo);
+          if (pseudoStyle.content === "none" || pseudoStyle.content === "normal") continue;
+          copy.dataset.cardSortPseudo = index;
+          const declarations = [...pseudoStyle].map(property => `${property}:${pseudoStyle.getPropertyValue(property)};`).join("");
+          pseudoRules.push(`[data-card-sort-pseudo="${index}"]${pseudo}{${declarations}}`);
+        }
+      });
+      previewStyles.textContent = pseudoRules.join("\n");
+      document.head.appendChild(previewStyles);
+      preview.classList.add("card-sort-preview");
+      preview.style.setProperty("width", `${rect.width}px`, "important");
+      preview.style.setProperty("height", `${rect.height}px`, "important");
+      preview.style.left = `${rect.left}px`;
+      preview.style.top = `${rect.top}px`;
+      preview.setAttribute("aria-hidden", "true");
+      preview.inert = true;
+      document.body.appendChild(preview);
+      if (dragClass) list.classList.add(dragClass);
+      sourceStyles = getUnit(card).map(node => ({ node, style: node.getAttribute("style") }));
+      placeholders = sourceStyles.map(({ node }) => {
+        const placeholder = node.cloneNode(true);
+        placeholder.removeAttribute("id");
+        placeholder.querySelectorAll("[id]").forEach(child => child.removeAttribute("id"));
+        placeholder.classList.add("card-sort-placeholder");
+        placeholder.style.setProperty("pointer-events", "none", "important");
+        placeholder.setAttribute("aria-hidden", "true");
+        placeholder.inert = true;
+        node.parentNode.insertBefore(placeholder, node);
+        node.style.setProperty("position", "absolute", "important");
+        node.style.setProperty("opacity", "0", "important");
+        node.style.setProperty("pointer-events", "none", "important");
+        return placeholder;
+      });
+      document.body.classList.add("card-sorting");
+      card.classList.add("card-sort-source");
+      card._scrolling = false;
+    },
+    onDragMove: e => {
+      if (!preview) return;
+      const point = e.touches ? e.touches[0] : e;
+      moved = true;
+      pointerX = point.clientX;
+      pointerY = point.clientY;
+      preview.style.left = `${pointerX - offsetX}px`;
+      preview.style.top = `${pointerY - offsetY}px`;
+      updateTarget();
+      if (!scrollFrame) scrollFrame = requestAnimationFrame(autoScroll);
+    },
+    onDragEnd: async e => {
+      if (!preview) return;
+      if (scrollFrame) cancelAnimationFrame(scrollFrame);
+      scrollFrame = 0;
+      preview?.remove();
+      preview = null;
+      previewStyles?.remove();
+      previewStyles = null;
+      placeholders.forEach(item => item.remove());
+      placeholders = [];
+      sourceStyles.forEach(({ node, style }) => {
+        if (style === null) node.removeAttribute("style");
+        else node.setAttribute("style", style);
+      });
+      sourceStyles = [];
+      if (dragClass) list.classList.remove(dragClass);
+      cardSortActive = false;
+      document.body.classList.remove("card-sorting");
+      card.classList.remove("card-sort-source");
+      const destination = target;
+      const dropPosition = position;
+      clearTarget();
+      if (!moved || !destination || e.type === "touchcancel" || e.type === "blur") return;
+      cardSortBusy = true;
+      try {
+        await onDrop(destination, dropPosition);
+      } catch (error) {
+        console.error("Failed to sort cards", error);
+        showStatusMessage(error.message || (currentLang === "zh" ? "排序失败，请检查同步状态。" : "Sorting failed. Check sync status."), "error", 8000);
+      } finally {
+        cardSortBusy = false;
+      }
+    }
   });
 }
 
@@ -4753,7 +5383,7 @@ function randomBubbleColor(inputType) {
 }
 
 function initPinnedBubbleInteractions() {
-  const bubbles = document.querySelectorAll(".pinned-bubble");
+  const bubbles = document.querySelectorAll("#pinned-bubbles-container .pinned-bubble");
 
   bubbles.forEach(bubble => {
     let offsetX = 0;
@@ -4852,7 +5482,7 @@ async function toggleBookmark() {
   personalSettings.updatedAt = Date.now();
 
   await saveLocalJsonData("ledger-personal-settings.json", personalSettings);
-  smartSync(selectedRepos, token, { push: true, syncPersonalSettings: true });
+  queueSyncChange({ syncPersonalSettings: true }, `${exists ? "取消收藏" : "收藏"}页面：${title}`, `${exists ? "Removed favourite" : "Favourited page"}: ${title}`);
 
   updateBookmarkIcon();
 }
@@ -4886,6 +5516,7 @@ async function renderHomeFavourites() {
     item.className = "home-fav-item";
     item.textContent = fav.title;
     item.dataset.index = index;
+    item.dataset.sortKey = JSON.stringify(fav);
 
     row.appendChild(item);
   });
@@ -4897,76 +5528,39 @@ async function renderHomeFavourites() {
 }
 
 function initFavouriteInteractions() {
-  const items = document.querySelectorAll(".home-fav-item");
-
-  items.forEach(item => {
-    let currentDragX = 0;
-
-    attachMobileGesture(item, {
-      enableClick: true,
-      dragMode: "longpress",
-      longPressTime: 300,
-
-      onClick: () => {
-        const index = Number(item.dataset.index);
-        openFavouriteByIndex(index);
-      },
-
-      onDragStart: (e, el, startX, startY) => {
-        el.classList.add("dragging");
-      },
-
-      onDragMove: (e, el, startX, startY) => {
-        const x = e.touches[0].clientX;
-        currentDragX = x;
-        el.style.transform = `translateX(${x - startX}px)`;
-      },
-
-      onDragEnd: (e, el) => {
-        el.style.transform = "";
-        el.classList.remove("dragging");
-
-        let nearest = null;
-        let nearestDist = Infinity;
-
-        items.forEach(other => {
-          if (other === el) return;
-
-          const rect = other.getBoundingClientRect();
-          const center = rect.left + rect.width / 2;
-          const dist = Math.abs(currentDragX - center);
-
-          if (dist < nearestDist) {
-            nearestDist = dist;
-            nearest = other;
-          }
-        });
-
-        if (nearest && nearestDist < 50) {
-          swapFavouriteItems(el, nearest);
-        }
-      }
+  const list = document.getElementById("home-bookmarks");
+  list.querySelectorAll(".home-fav-item").forEach(item => {
+    attachCardSorting(item, {
+      list,
+      selector: ".home-fav-item",
+      getHighlight: () => null,
+      onClick: () => openFavouriteByIndex(Number(item.dataset.index)),
+      onDrop: (target, position) => reorderFavouriteItems(item, target, position)
     });
   });
 }
 
-async function swapFavouriteItems(a, b) {
+async function reorderFavouriteItems(a, b, position) {
   const i = Number(a.dataset.index);
   const j = Number(b.dataset.index);
 
   const personalSettings = await loadLocalJsonData("ledger-personal-settings.json", null);
-  const favs = personalSettings.favourites;
-
-  // swap
-  [favs[i], favs[j]] = [favs[j], favs[i]];
-
-  personalSettings.updatedAt = Date.now();
-
+  const favs = personalSettings?.favourites;
+  if (!favs || JSON.stringify(favs[i]) !== a.dataset.sortKey || JSON.stringify(favs[j]) !== b.dataset.sortKey) {
+    throw new Error(currentLang === "zh" ? "收藏已更改，请刷新后重试。" : "Favourites have changed. Refresh and try again.");
+  }
+  const [moved] = favs.splice(i, 1);
+  const targetIndex = j - (i < j ? 1 : 0);
+  favs.splice(targetIndex + (position === "after" ? 1 : 0), 0, moved);
+  const expected = JSON.stringify(favs);
+  personalSettings.updatedAt = Math.max(Date.now(), (personalSettings.updatedAt || 0) + 1);
   await saveLocalJsonData("ledger-personal-settings.json", personalSettings);
-  await smartSync(selectedRepos, token, { push: true, syncPersonalSettings: true });
-
-  // re-render
-  renderHomeFavourites();
+  queueSyncChange({ syncPersonalSettings: true }, `调整收藏顺序：${favs[targetIndex + (position === "after" ? 1 : 0)]?.title || ""}`, `Reordered favourite: ${favs[targetIndex + (position === "after" ? 1 : 0)]?.title || ""}`);
+  const synced = await loadLocalJsonData("ledger-personal-settings.json", null);
+  if (JSON.stringify(synced?.favourites) !== expected) {
+    throw new Error(currentLang === "zh" ? "同步覆盖了收藏顺序，请检查同步状态。" : "Sync overwrote the favourites order. Check sync status.");
+  }
+  await renderHomeFavourites();
 }
 
 async function openFavouriteByIndex(i) {
@@ -5050,8 +5644,23 @@ window.openWeatherSite = openWeatherSite;
 
 // history stacks
 let historyStack = [["home", "homeTitle", "Xiaoxin's Ledger App"]];
+const removedPageHistoryIds = new Set();
+let transactionRenderedHistoryId = null;
 let pageStackReturning = false;
 let pageStackDeparting = null;
+let openSelector = null;
+let keypadOpen = false;
+
+function getRenderedTransactionWorkspace() {
+  const entry = historyStack.find(item => item[4] === transactionRenderedHistoryId);
+  const subWorkspace = entry?.[0] === "create"
+    ? workspace.create
+    : entry?.[0] === "transaction"
+      ? workspace.transactions[entry[2]?.transactionId]
+      : null;
+  if (!subWorkspace) throw new Error("The displayed transaction workspace is unavailable.");
+  return subWorkspace;
+}
 
 const accountTitleHeader = document.querySelector(".header-bar");
 const accountTitle = document.getElementById("app-title");
@@ -5102,6 +5711,7 @@ window.addEventListener("resize", fitAccountTitle);
 document.fonts.ready.then(fitAccountTitle);
 
 async function showPage(name, title = latestTitle, options = {}) {
+  flushAutoSave();
   const t = translations[currentLang];
 
   const listPage = document.getElementById("filtered-entries-page");
@@ -5111,7 +5721,7 @@ async function showPage(name, title = latestTitle, options = {}) {
       historyStack[historyStack.length - 1][0] !== name) {
     const listIndex = findFilteredEntriesHistoryIndex();
     if (listIndex !== -1) {
-      historyStack[listIndex] = [name, title, options, historyStack[listIndex][3]];
+      historyStack[listIndex] = [name, title, options, historyStack[listIndex][3], historyStack[listIndex][4]];
       await renderFilteredEntriesPage(options);
       return;
     }
@@ -5169,15 +5779,16 @@ async function showPage(name, title = latestTitle, options = {}) {
     pageWasAdded = true;
 
     // push a new history entry for this new page
-    history.pushState({ page: latestPage }, "", location.href);
-    historyStack.push([latestPage, latestTitle, options]); // add to the historyStack
+    const pageHistoryId = crypto.randomUUID();
+    history.pushState({ page: latestPage, pageHistoryId }, "", location.href);
+    historyStack.push([latestPage, latestTitle, options, undefined, pageHistoryId]);
   } else if (name === "filtered-entries" || name === "transaction") {
     const sameTransaction = name !== "transaction" ||
       latestOptions?.transactionId === options.transactionId;
     const focused = sameTransaction && historyStack[historyStack.length - 1][3];
     latestTitle = title;
     latestOptions = options;
-    historyStack[historyStack.length - 1] = [name, title, options, focused];
+    historyStack[historyStack.length - 1] = [name, title, options, focused, latest[4]];
   }
 
   if (latestPage.includes("create")) { // when creating an entry
@@ -5231,6 +5842,9 @@ async function showPage(name, title = latestTitle, options = {}) {
   // show the page
   target.style.display = ["account-detail", "filtered-entries"].includes(latestPage) ? "flex" : "block";
   target.style.zIndex = historyStack.length;
+  if (target.id === "transaction-page") {
+    transactionRenderedHistoryId = historyStack[historyStack.length - 1][4];
+  }
   syncPageStackLayout(target, pageWasAdded && !pageStackReturning);
   pageStackReturning = false;
   
@@ -5388,6 +6002,7 @@ async function showPage(name, title = latestTitle, options = {}) {
         </div>
       </div>
 
+      <p id="lp-sort-hint" class="card-sort-hint"></p>
       <div id="rewards-hub-loyaltyprograms"></div>
 
       <!-- Inline add form (initially hidden) -->
@@ -5414,39 +6029,24 @@ async function showPage(name, title = latestTitle, options = {}) {
         </div>
       </div>
 
+      <p class="card-sort-hint">${currentLang === "zh" ? "鼠标拖动或长按排序，仅可在同一账本内排序。" : "Drag with a mouse or long-press to sort within the same ledger."}</p>
       <div id="rewards-hub-creditcards"></div>
     `;
     scroll.appendChild(creditSection);
     renderRewardsHubCreditCards();
 
   } else if (latestPage === "accounts") {
-    accountManagementActive = false;
     loadAccounts(options.activeRepoId);
 
     const settingsBtn = document.getElementById("accounts-settings-btn");
     const menu = document.getElementById("accounts-settings-menu");
-    const sortAction = document.getElementById("accounts-sort-action");
     const addAction = document.getElementById("accounts-add-action");
     settingsBtn.style.display = "block";
     settingsBtn.onclick = () => {
       menu.hidden = !menu.hidden;
       settingsBtn.setAttribute("aria-expanded", String(!menu.hidden));
     };
-    sortAction.textContent = currentLang === "zh" ? "排序账户" : "Sort accounts";
     addAction.textContent = currentLang === "zh" ? "新增账户" : "Add account";
-    sortAction.onclick = () => {
-      if (accountManagementBusy) {
-        showStatusMessage(currentLang === "zh" ? "正在保存账户更改，请稍候。" : "Saving account changes. Please wait.", "error");
-        return;
-      }
-      accountManagementActive = !accountManagementActive;
-      sortAction.textContent = accountManagementActive
-        ? (currentLang === "zh" ? "完成排序" : "Finish sorting")
-        : (currentLang === "zh" ? "排序账户" : "Sort accounts");
-      menu.hidden = true;
-      settingsBtn.setAttribute("aria-expanded", "false");
-      loadAccounts(options.activeRepoId);
-    };
     addAction.onclick = () => {
       if (accountManagementBusy) {
         showStatusMessage(currentLang === "zh" ? "正在保存账户更改，请稍候。" : "Saving account changes. Please wait.", "error");
@@ -5568,7 +6168,12 @@ async function showPage(name, title = latestTitle, options = {}) {
   } else if (latestPage === "grocery-search") {
     document.getElementById("manage-btn-headerbar").style.display = "block";
     disablePageSwipe(target);
-    RenderGrocerySearch();
+    try {
+      await RenderGrocerySearch();
+    } catch (error) {
+      console.error("Failed to open grocery search:", error);
+      showStatusMessage(currentLang === "zh" ? "无法打开购物搜索，请检查本地数据。" : "Cannot open grocery search. Check local data.", "error", 8000);
+    }
 
   } else { // for all other pages
 
@@ -5589,13 +6194,13 @@ async function showPage(name, title = latestTitle, options = {}) {
 
       for (const entry of Object.values(repoEntries)) {
         if (!entry?.transactionTime) continue;
-        const transactionDate = new Date(entry.transactionTime);
+        const transactionDate = new Date(entry.transactionTime.replace(" ", "T"));
         if (Number.isNaN(transactionDate.getTime())) continue;
 
         entryCount += 1;
-        const entryDate = new Date(
+        const entryDate = makeLocalDate(
           transactionDate.getFullYear(),
-          transactionDate.getMonth(),
+          transactionDate.getMonth() + 1,
           transactionDate.getDate()
         );
         if (!earliestEntryDate || entryDate < earliestEntryDate) {
@@ -5606,9 +6211,13 @@ async function showPage(name, title = latestTitle, options = {}) {
 
     const today = new Date();
     const todayUtc = Date.UTC(today.getFullYear(), today.getMonth(), today.getDate());
-    const earliestEntryUtc = earliestEntryDate
-      ? Date.UTC(earliestEntryDate.getFullYear(), earliestEntryDate.getMonth(), earliestEntryDate.getDate())
-      : null;
+    let earliestEntryUtc = null;
+    if (earliestEntryDate) {
+      const date = new Date(0);
+      date.setUTCHours(0, 0, 0, 0);
+      date.setUTCFullYear(earliestEntryDate.getFullYear(), earliestEntryDate.getMonth(), earliestEntryDate.getDate());
+      earliestEntryUtc = date.getTime();
+    }
     const loggingDays = earliestEntryUtc === null
       ? 0
       : Math.max(0, Math.floor((todayUtc - earliestEntryUtc) / 86400000) + 1);
@@ -5622,6 +6231,7 @@ async function showPage(name, title = latestTitle, options = {}) {
 window.showPage = showPage;
 
 async function goBack() {
+  flushAutoSave();
   closeSelector();
 
   if (historyStack.length > 1) {
@@ -5795,12 +6405,14 @@ function renderAlertCenter() {
 
   container.innerHTML = `
     <div class="home-section-title">${t.alerts}</div>
-    ${alertItems.map(item => `
-      <div class="alert-item alert-item--${item.urgent ? "urgent" : "upcoming"}"
-           onclick="${item.onclick}">
-        <span>${item.text}</span>
-      </div>
-    `).join("")}
+    <div class="alert-items">
+      ${alertItems.map(item => `
+        <div class="alert-item alert-item--${item.urgent ? "urgent" : "upcoming"}"
+             onclick="${item.onclick}">
+          <span>${item.text}</span>
+        </div>
+      `).join("")}
+    </div>
   `;
 }
 
@@ -5943,7 +6555,7 @@ async function deleteEntry(repoId, entryId) {
   await saveLocalJsonData("localLedgerDataMap.json", localLedgerDataMap);
   await saveLocalJsonData("ledger-settings.json", settingsMap);
 
-  await smartSync(selectedRepos, token, { push: true, syncLedgerData: true, repoId: repoId });
+  queueSyncChange({ repoId }, `删除账目：${entry.transactionTime} · ${entry.amount}`, `Deleted entry: ${entry.transactionTime} · ${entry.amount}`);
 }
 
 function removeEntryFromTagMap(settingsMap, repoId, entry) {
@@ -6255,7 +6867,7 @@ async function changeAccountOrder(repoId, type, sourceId, targetId, position) {
     const expectedOrder = accounts.map(account => account.id);
     settingsMap[repoId].updatedAt = Math.max(Date.now(), (settingsMap[repoId].updatedAt || 0) + 1);
     await saveLocalJsonData("ledger-settings.json", settingsMap);
-    await smartSync(selectedRepos, token, { push: true, syncLedgerData: true, repoId });
+    queueSyncChange({ repoId }, `调整账户：${source.name}`, `Reordered or moved account: ${source.name}`);
     const synced = settingsMap[repoId]?.accounts[type] || [];
     if (JSON.stringify(synced.map(account => account.id)) !== JSON.stringify(expectedOrder) ||
         (position === "inside" && !synced.find(account => account.id === targetId)?.["sub-accounts"]?.some(account => account.id === sourceId))) {
@@ -6270,110 +6882,11 @@ async function changeAccountOrder(repoId, type, sourceId, targetId, position) {
     showStatusMessage(error.message || (zh ? "账户更新失败，请检查同步状态。" : "Account update failed. Check sync status."), "error", 8000);
   } finally {
     accountManagementBusy = false;
-    if (accountManagementActive && latestPage === "accounts" &&
+    if (latestPage === "accounts" &&
         document.getElementById("accounts-container").dataset.activeRepoId === String(repoId)) {
       loadAccounts(repoId);
     }
   }
-}
-
-function enableAccountCardSorting(card, list, repoId, type, accountId) {
-  let drag = null;
-  let scrollFrame = 0;
-  const clearTargets = () => list.querySelectorAll(".drop-inside")
-    .forEach(element => element.classList.remove("drop-inside"));
-  const restoreOrder = () => list.insertBefore(card, drag.originalNext);
-  const updateTarget = (x, y) => {
-    const target = document.elementFromPoint(x, y)?.closest(".account-card");
-    if (target === card && drag.target && drag.position !== "inside") return;
-    clearTargets();
-    drag.target = target && target.parentElement === list && target !== card ? target : null;
-    if (!drag.target) {
-      restoreOrder();
-      drag.preview.classList.remove("is-nesting");
-      return;
-    }
-    const box = target.getBoundingClientRect();
-    const horizontal = (x - box.left) / box.width;
-    const vertical = (y - box.top) / box.height;
-    drag.position = horizontal < 0.2 || vertical < 0.25 ? "before"
-      : horizontal > 0.8 || vertical > 0.75 ? "after" : "inside";
-    drag.preview.classList.toggle("is-nesting", drag.position === "inside");
-    if (drag.position === "inside") {
-      restoreOrder();
-      target.classList.add("drop-inside");
-    } else {
-      list.insertBefore(card, drag.position === "before" ? target : target.nextElementSibling);
-    }
-  };
-  const autoScroll = () => {
-    scrollFrame = 0;
-    if (!drag?.moved) return;
-    const scroll = list.closest(".scroll");
-    if (!scroll) return;
-    const box = scroll.getBoundingClientRect();
-    const direction = drag.y < box.top + 40 ? -1 : drag.y > box.bottom - 40 ? 1 : 0;
-    if (!direction) return;
-    const previous = scroll.scrollTop;
-    scroll.scrollTop += direction * 12;
-    if (scroll.scrollTop !== previous) {
-      updateTarget(drag.x, drag.y);
-      scrollFrame = requestAnimationFrame(autoScroll);
-    }
-  };
-  const finish = event => {
-    if (!drag || drag.id !== event.pointerId) return;
-    const { moved, target, position, preview } = drag;
-    if (scrollFrame) cancelAnimationFrame(scrollFrame);
-    scrollFrame = 0;
-    preview?.remove();
-    card.classList.remove("dragging");
-    clearTargets();
-    const shouldCommit = event.type === "pointerup" && moved && target;
-    if (!shouldCommit || position === "inside") restoreOrder();
-    drag = null;
-    if (list.hasPointerCapture(event.pointerId)) list.releasePointerCapture(event.pointerId);
-    if (shouldCommit) {
-      changeAccountOrder(repoId, type, accountId, target.dataset.accountId, position);
-    }
-  };
-  card.addEventListener("pointerdown", event => {
-    if (accountManagementBusy || !event.isPrimary || (event.pointerType === "mouse" && event.button !== 0)) return;
-    event.preventDefault();
-    const box = card.getBoundingClientRect();
-    drag = { id: event.pointerId, startX: event.clientX, startY: event.clientY, x: event.clientX, y: event.clientY,
-      offsetX: event.clientX - box.left, offsetY: event.clientY - box.top, originalNext: card.nextElementSibling,
-      moved: false, target: null, position: null, preview: null };
-    list.setPointerCapture(event.pointerId);
-  });
-  list.addEventListener("pointermove", event => {
-    if (!drag || drag.id !== event.pointerId) return;
-    if (!drag.moved && Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < 8) return;
-    if (!drag.moved) {
-      drag.moved = true;
-      const box = card.getBoundingClientRect();
-      drag.preview = card.cloneNode(true);
-      drag.preview.classList.add("account-drag-preview");
-      drag.preview.querySelector(".account-card-actions")?.remove();
-      drag.preview.setAttribute("aria-hidden", "true");
-      drag.preview.inert = true;
-      drag.preview.style.width = `${box.width}px`;
-      drag.preview.style.height = `${box.height}px`;
-      drag.preview.style.transformOrigin = `${drag.offsetX}px ${drag.offsetY}px`;
-      document.getElementById("accounts-page").appendChild(drag.preview);
-      card.classList.add("dragging");
-    }
-    drag.x = event.clientX;
-    drag.y = event.clientY;
-    const pageBox = document.getElementById("accounts-page").getBoundingClientRect();
-    drag.preview.style.left = `${drag.x - drag.offsetX - pageBox.left}px`;
-    drag.preview.style.top = `${drag.y - drag.offsetY - pageBox.top}px`;
-    updateTarget(drag.x, drag.y);
-    if (!scrollFrame) scrollFrame = requestAnimationFrame(autoScroll);
-  });
-  list.addEventListener("pointerup", finish);
-  list.addEventListener("pointercancel", finish);
-  list.addEventListener("lostpointercapture", finish);
 }
 
 document.addEventListener("click", event => {
@@ -6534,22 +7047,12 @@ function loadAccounts(repoId) {
 
   const accounts = repoSettings.accounts;
   const currency = baseCurrency;
-  if (accountManagementActive) {
-    const toolbar = document.createElement("div");
-    toolbar.className = "account-sort-toolbar";
-    const done = document.createElement("button");
-    done.type = "button";
-    done.className = "secondary";
-    done.textContent = currentLang === "zh" ? "完成排序" : "Finish sorting";
-    done.onclick = () => document.getElementById("accounts-sort-action").click();
-    const hint = document.createElement("p");
-    hint.className = "account-management-hint";
-    hint.textContent = currentLang === "zh"
-      ? "拖动账户卡片：放在边缘排序，放在中间移入。只能在同一类别内操作。"
-      : "Drag cards to an edge to reorder, or to the center to move inside. Only accounts in the same category can be moved.";
-    toolbar.append(hint, done);
-    target.appendChild(toolbar);
-  }
+  const hint = document.createElement("p");
+  hint.className = "card-sort-hint";
+  hint.textContent = currentLang === "zh"
+    ? "鼠标拖动或长按卡片：放在边缘排序，放在中间移入同类别账户。"
+    : "Drag with a mouse or long-press a card: drop on an edge to reorder or in the center to move inside an account of the same type.";
+  target.appendChild(hint);
   const summary = document.createElement("div");
   summary.className = "accounts-total";
   const zh = currentLang === "zh";
@@ -6613,7 +7116,13 @@ function loadAccounts(repoId) {
     cards.className = "account-type-cards";
     list.forEach(acc => {
       const row = createAccountRow(repoId, type, acc.id);
-      if (accountManagementActive) enableAccountCardSorting(row, cards, repoId, type, acc.id);
+      attachCardSorting(row, {
+        list: cards,
+        selector: ".account-card",
+        allowInside: true,
+        canStart: e => !accountManagementBusy && !e.target.closest(".account-card-actions"),
+        onDrop: (target, position) => changeAccountOrder(repoId, type, acc.id, target.dataset.accountId, position)
+      });
       cards.appendChild(row);
     });
     group.appendChild(cards);
@@ -6740,15 +7249,13 @@ function createAccountRow(repoId, type, accountId) {
   const card = document.createElement("div");
   card.className = "account-card";
   card.dataset.accountId = accountId;
-  card.classList.toggle("sorting", accountManagementActive);
   const row = document.createElement("div");
   row.className = "account-row";
-  row.setAttribute("role", accountManagementActive ? "group" : "button");
-  if (accountManagementActive) row.setAttribute("aria-label", currentLang === "zh" ? `排序 ${acc.name}` : `Sort ${acc.name}`);
-  if (!accountManagementActive) row.tabIndex = 0;
+  row.setAttribute("role", "button");
+  row.tabIndex = 0;
 
   row.addEventListener("keydown", event => {
-    if (!accountManagementActive && event.target === row && (event.key === "Enter" || event.key === " ")) {
+    if (event.target === row && (event.key === "Enter" || event.key === " ")) {
       event.preventDefault();
       row.click();
     }
@@ -6772,11 +7279,12 @@ function createAccountRow(repoId, type, accountId) {
     actions.inert = !visible;
   };
   let deleting = false;
-  if (!accountManagementActive) attachMobileGesture(card, {
+  attachMobileGesture(card, {
     enableClick: true,
     dragMode: "immediate",
     dragDirection: "horizontal",
     onClick: e => {
+      if (card.classList.contains("card-sort-source")) return;
       if (e.target.closest(".edit-btn")) {
         showPage("account-edit", currentLang === "zh" ? `编辑 ${acc.name}` : `Edit ${acc.name}`, {
           activeRepoId: repoId, accountType: type, accountId
@@ -6801,12 +7309,18 @@ function createAccountRow(repoId, type, accountId) {
       el._startX = startX;
     },
     onDragEnd: (e, el) => {
+      if (card.classList.contains("card-sort-source")) {
+        delete el._startX;
+        return;
+      }
       const diff = el._startX - e.changedTouches[0].clientX;
       delete el._startX;
       if (diff > 40) setActionsVisible(true);
       else if (diff < -40) setActionsVisible(false);
     },
-    onRightClick: () => setActionsVisible(true)
+    onRightClick: () => {
+      if (!card.classList.contains("card-sort-source")) setActionsVisible(true);
+    }
   });
 
   // Sub-accounts
@@ -7477,7 +7991,7 @@ function renderAccountDetailContent(repoId, accountType, accountId, tabKey = "al
 
         settingsMap[repoId].updatedAt = Date.now();
         await saveLocalJsonData("ledger-settings.json", settingsMap);
-        await smartSync(selectedRepos, token, { push: true, syncLedgerData: true, repoId: repoId });
+        queueSyncChange({ repoId }, `更新信用卡还款状态：${account.name}`, `Updated credit card payment status: ${account.name}`);
 
         renderAccountDetailContent(repoId, accountType, accountId, tabKey);
         loadAccounts(repoId);
@@ -8276,6 +8790,50 @@ function renderAccountEditPage(repoId, accountType, accountId) {
 
   wrapper.querySelectorAll(".edit-panel").forEach(panel => {
     const subIndex = panel.dataset.tab === "main" ? null : Number(panel.dataset.tab.slice(4));
+    if (subIndex !== null) {
+      const makePrimary = document.createElement("button");
+      makePrimary.type = "button";
+      makePrimary.className = "account-promote-sub";
+      makePrimary.textContent = currentLang === "zh" ? "独立为主账户" : "Make primary account";
+      panel.appendChild(makePrimary);
+      makePrimary.addEventListener("click", async () => {
+        if (deletingAccount || accountManagementBusy) return;
+        const target = subs[subIndex];
+        const zh = currentLang === "zh";
+        const credit = accountType === "creditCards";
+        const differentCurrency = credit && target.currency !== account.currency;
+        const message = zh
+          ? `将“${target.name}”独立为主账户？原有账单和账户信息会保留。`
+          : `Make "${target.name}" a primary account? Its entries and account information will be retained.`;
+        const creditWarning = credit
+          ? (differentCurrency
+            ? (zh ? "\n币种不同，信用额度和额度提醒将清空；账单日、还款日和时区将复制。已还清记录不会复制。" : "\nBecause the currencies differ, the credit limit and alert will be cleared. Statement date, due date and time zone will be copied, but paid records will not.")
+            : (zh ? "\n账单日、还款日、额度、额度提醒和时区将复制；已还清记录不会复制。请检查独立后的额度。" : "\nStatement date, due date, credit limit, alert and time zone will be copied, but paid records will not. Check the resulting credit limit."))
+          : "";
+        const draftWarning = getDraftState() !== initialDraft
+          ? (zh ? "\n尚未保存的账户修改将丢失。" : "\nUnsaved account changes will be lost.")
+          : "";
+        if (!confirm(message + creditWarning + draftWarning)) return;
+        deletingAccount = true;
+        accountManagementBusy = true;
+        wrapper.querySelectorAll(".account-edit-delete, .account-promote-sub").forEach(button => { button.disabled = true; });
+        addSubButton.disabled = true;
+        document.getElementById("save-btn-headerbar").disabled = true;
+        try {
+          await promoteSubAccount(repoId, accountType, accountId, target.id);
+          showStatusMessage(zh ? "子账户已独立" : "Sub-account made primary", "success");
+        } catch (error) {
+          console.error("Failed to make sub-account primary", error);
+          showStatusMessage(error.message || (zh ? "账户更新失败，请检查同步状态。" : "Account update failed. Check sync status."), "error", 8000);
+        } finally {
+          deletingAccount = false;
+          accountManagementBusy = false;
+          document.getElementById("save-btn-headerbar").disabled = false;
+          if (latestPage === "account-edit" && latestOptions.activeRepoId === repoId &&
+              latestOptions.accountId === accountId) renderAccountEditPage(repoId, accountType, accountId);
+        }
+      });
+    }
     const deleteButton = document.createElement("button");
     deleteButton.type = "button";
     deleteButton.className = "account-edit-delete";
@@ -8314,6 +8872,47 @@ function renderAccountEditPage(repoId, accountType, accountId) {
       });
     });
   });
+}
+
+async function promoteSubAccount(repoId, accountType, accountId, childId) {
+  const zh = currentLang === "zh";
+  const accounts = settingsMap[repoId]?.accounts[accountType];
+  const parent = accounts?.find(item => item.id === accountId);
+  const child = parent?.["sub-accounts"]?.find(item => item.id === childId);
+  if (!child || findAccountById(repoId, child.id)?.account !== child) {
+    throw new Error(zh ? "账户已更改，请刷新后重试。" : "Accounts have changed. Refresh and try again.");
+  }
+  assertAccountCanHaveChildren(repoId, parent);
+  getAccountDeletionEntryIds(repoId, parent, child);
+  parent["sub-accounts"].splice(parent["sub-accounts"].indexOf(child), 1);
+  child["sub-accounts"] = [];
+  if (accountType === "creditCards") {
+    for (const field of ["statementDate", "dueDate", "timeZoneOffset"]) {
+      if (Object.prototype.hasOwnProperty.call(parent, field)) child[field] = parent[field];
+    }
+    if (parent.currency === child.currency) {
+      for (const field of ["creditLimit", "creditAlertThreshold"]) {
+        if (Object.prototype.hasOwnProperty.call(parent, field)) child[field] = parent[field];
+      }
+    } else {
+      delete child.creditLimit;
+      delete child.creditAlertThreshold;
+    }
+    delete child.paidStatus;
+  }
+  delete parent._pendingSubOrder;
+  accounts.splice(accounts.indexOf(parent) + 1, 0, child);
+  const expectedChild = JSON.stringify(child);
+  const expectedChildren = JSON.stringify(parent["sub-accounts"].map(item => item.id));
+  settingsMap[repoId].updatedAt = Math.max(Date.now(), (settingsMap[repoId].updatedAt || 0) + 1);
+  await saveLocalJsonData("ledger-settings.json", settingsMap);
+  queueSyncChange({ repoId }, `子账户独立：${child.name}`, `Made sub-account independent: ${child.name}`);
+  const synced = settingsMap[repoId]?.accounts[accountType] || [];
+  const syncedParent = synced.find(item => item.id === accountId);
+  if (JSON.stringify(synced.find(item => item.id === child.id)) !== expectedChild ||
+      !syncedParent || JSON.stringify((syncedParent["sub-accounts"] || []).map(item => item.id)) !== expectedChildren) {
+    throw new Error(zh ? "同步覆盖了账户更改，请检查同步状态。" : "Sync overwrote the account change. Check sync status.");
+  }
 }
 
 function confirmManagedAccountDeletion(repoId, accountType, accountId, subAccountId, {
@@ -8465,7 +9064,7 @@ async function deleteManagedAccount(repoId, accountType, accountId, targetId, is
   settingsMap[repoId].updatedAt = Math.max(Date.now(), (settingsMap[repoId].updatedAt || 0) + 1);
   await saveLocalJsonData("localLedgerDataMap.json", localLedgerDataMap);
   await saveLocalJsonData("ledger-settings.json", settingsMap);
-  await smartSync(selectedRepos, token, { push: true, syncLedgerData: true, repoId });
+  queueSyncChange({ repoId }, `删除账户：${target.name}`, `Deleted account: ${target.name}`);
   const syncedParent = settingsMap[repoId]?.accounts[accountType]?.find(account => account.id === accountId);
   if (isSubAccount ? syncedParent?.["sub-accounts"]?.some(sub => sub.id === targetId) : syncedParent) {
     throw new Error("Cloud data restored the deleted account during sync");
@@ -8566,13 +9165,9 @@ async function saveAccountEdits(repoId, accountType, accountId) {
   // UPDATE TIMESTAMP
   settingsMap[repoId].updatedAt = Date.now();
 
-  // SAVE + SYNC
+  // Save locally and mark the change for synchronization.
   await saveLocalJsonData("ledger-settings.json", settingsMap);
-  await smartSync(selectedRepos, token, {
-    push: true,
-    syncLedgerData: true,
-    repoId
-  });
+  queueSyncChange({ repoId }, `修改账户：${account.name}`, `Edited account: ${account.name}`);
 
   goBack();
 }
@@ -8825,11 +9420,11 @@ async function saveAccountAdd({ activeRepoId, mode, accountType, accountId }) {
   repairAccountDefaults(activeRepoId);
 
   // -----------------------------
-  // 6. Persist + Sync
+  // 6. Persist locally and mark the change for synchronization.
   // -----------------------------
   settingsMap[activeRepoId].updatedAt = Math.max(Date.now(), (settingsMap[activeRepoId].updatedAt || 0) + 1);
   await saveLocalJsonData("ledger-settings.json", settingsMap);
-  await smartSync(selectedRepos, token, { push: true, syncLedgerData: true, repoId: activeRepoId });
+  queueSyncChange({ repoId: activeRepoId }, `新增账户：${base.name}`, `Added account: ${base.name}`);
   if (mode === "sub") {
     const parent = settingsMap[activeRepoId]?.accounts[accountType]?.find(account => account.id === accountId);
     if (!parent?.["sub-accounts"]?.some(sub => sub.id === base.id)) {
@@ -8865,6 +9460,15 @@ async function loadLabels(activeRepoId, task, type, title) {
   block.classList.add("repo-block");
 
   let primaryCategories = repoSettings[type];
+  if (task === "manage-labels" && primaryCategories?.length) {
+    const hint = document.createElement("p");
+    hint.className = "card-sort-hint";
+    const hierarchical = ["expense-categories", "income-categories"].includes(type);
+    hint.textContent = currentLang === "zh"
+      ? `鼠标拖动或长按排序。${hierarchical ? "二级分类或不含二级分类的一级分类可移入其他一级分类。" : ""}左滑或右键显示编辑和删除。`
+      : `Drag with a mouse or long-press to sort. ${hierarchical ? "A secondary category or a primary category without secondaries can be moved inside another primary category. " : ""}Swipe left or right-click to edit or delete.`;
+    block.appendChild(hint);
+  }
 
   if (!primaryCategories || primaryCategories.length === 0) {
     const emptyMsg = document.createElement("button");
@@ -9042,6 +9646,7 @@ function createAddCategoryRow(name, icon, parentWrapper, block, repoId, task, ty
   // wrapper for one row
   const categoryWrapper = document.createElement("div");
   categoryWrapper.classList.add(isSecondary ? "secondary-wrapper" : "category-wrapper");
+  categoryWrapper.classList.add("category-add-wrapper");
 
   // inner row container
   const rowContent = document.createElement("div");
@@ -9255,7 +9860,7 @@ function createCategoryInputRow(activeRepoId, task, type, title, hasSecondary, o
 
     settingsMap[activeRepoId].updatedAt = Date.now();
     await saveLocalJsonData("ledger-settings.json", settingsMap);
-    await smartSync(selectedRepos, token, { push: true, syncLedgerData: true, repoId: activeRepoId });
+    queueSyncChange({ repoId: activeRepoId }, `${options.label ? "修改" : "新增"}${title}：${name}`, `${options.label ? "Edited" : "Added"} ${title}: ${name}`);
     loadLabels(activeRepoId, task, type, title);
   });
 
@@ -9474,7 +10079,7 @@ function handleDeleteClick(block, activeRepoId, task, type, title, hasSecondary)
           settingsMap[activeRepoId][type] = categories;
           settingsMap[activeRepoId].updatedAt = Date.now();
           await saveLocalJsonData("ledger-settings.json", settingsMap);
-          await smartSync(selectedRepos, token, { push: true, syncLedgerData: true, repoId: activeRepoId });
+          queueSyncChange({ repoId: activeRepoId }, `删除${title}：${[...primaryToDelete, ...secondaryToDelete.map(item => item.name)].join("、")}`, `Deleted ${title}: ${[...primaryToDelete, ...secondaryToDelete.map(item => item.name)].join(", ")}`);
 
           loadLabels(activeRepoId, task, type, title);
         }
@@ -9571,6 +10176,9 @@ function createCategoryRow(name, icon, parentWrapper, block, activeRepoId, task,
   btn.dataset.name = name;
   btn.dataset.type = isSecondary ? "secondary" : "primary";
   btn.dataset.parentName = parentName;
+  rowContent.dataset.name = name;
+  rowContent.dataset.type = btn.dataset.type;
+  rowContent.dataset.parentName = parentName;
   rowContent.appendChild(btn);
 
   // attach to wrapper
@@ -9582,141 +10190,6 @@ function createCategoryRow(name, icon, parentWrapper, block, activeRepoId, task,
     handle.classList.add("drag-handle");
     handle.textContent = "≡";
     rowContent.appendChild(handle);
-
-    let pressTimer;
-    let longPress = false;
-    let isDragging = false;
-    let dragInfo = null;
-    let ghost = null;
-
-    handle.addEventListener("pointerdown", e => {
-      if (e.pointerType === "mouse" && e.button !== 0) return;
-
-      e.stopPropagation();
-      e.preventDefault();
-
-      isDragging = true;
-      longPress = false;
-      clearTimeout(pressTimer);
-
-      if (!isSecondary) {
-        block.querySelectorAll(".secondary-wrapper").forEach(w => {
-          w.style.display = "none";
-        });
-      }
-
-      const btnRect = btn.getBoundingClientRect();
-
-      dragInfo = {
-        startY: e.clientY,
-        startTop: btnRect.top,
-        height: btnRect.height,
-        draggedName: btn.dataset.name,
-        draggedType: btn.dataset.type,
-        draggedParent: btn.dataset.parentName
-      };
-
-      btn.classList.add("dragging");
-
-      handle.setPointerCapture(e.pointerId);
-
-      // Compute row position BEFORE cloning
-      const rowRect = rowContent.getBoundingClientRect();
-
-      // Create ghost
-      ghost = rowContent.cloneNode(true);
-      ghost.classList.add("drag-ghost");
-
-      ghost.style.width = `${rowRect.width}px`;
-      ghost.style.position = "fixed";
-      ghost.style.left = `${rowRect.left}px`;
-      ghost.style.top = `${e.clientY - dragInfo.height / 2}px`;
-      ghost.style.pointerEvents = "none";
-      ghost.style.opacity = "0.9";
-      ghost.style.zIndex = "9999";
-
-      document.body.appendChild(ghost);
-
-      // Fade original row
-      rowContent.style.opacity = "0.3";
-    });
-
-    handle.addEventListener("pointermove", e => {
-      if (!isDragging || !dragInfo) return;
-
-      const dy = e.clientY - dragInfo.startY;
-
-      // Visual movement
-      ghost.style.transform = `translateY(${dy}px)`;
-
-      // Determine target row
-      const rows = [...block.querySelectorAll(".primary-category, .secondary-category")];
-      const currentCenter = dragInfo.startTop + dy + dragInfo.height / 2;
-
-      let targetBtn = null;
-      for (const r of rows) {
-        const rect = r.getBoundingClientRect();
-        if (currentCenter > rect.top && currentCenter < rect.bottom) {
-          targetBtn = r;
-          break;
-        }
-      }
-
-      dragInfo.targetBtn = targetBtn;
-    });
-
-    handle.addEventListener("pointerup", async e => {
-      // Stop dragging
-      if (!isDragging) return;
-      isDragging = false;
-
-      // Release pointer capture if used
-      try { handle.releasePointerCapture(e.pointerId); } catch { }
-
-      // Reset visuals
-      if (ghost) {
-        ghost.remove();
-        ghost = null;
-      }
-
-      rowContent.style.opacity = "";
-
-      // No drag info → nothing to reorder
-      if (!dragInfo || !dragInfo.targetBtn) {
-        dragInfo = null;
-        return;
-      }
-
-      // Extract drag info
-      const {
-        draggedName,
-        draggedType,
-        draggedParent,
-        targetBtn
-      } = dragInfo;
-
-      const targetName = targetBtn.dataset.name;
-      const targetType = targetBtn.dataset.type;
-      const targetParent = targetBtn.dataset.parentName;
-
-      // Compute before/after
-      const rect = targetBtn.getBoundingClientRect();
-      const position = e.clientY < rect.top + rect.height / 2 ? "before" : "after";
-
-      // Enforce rules
-      if (draggedType === "primary" && targetType === "secondary") return;
-      if (draggedName === targetName) return;
-      if (!targetName) return;
-
-      // Perform reorder
-      await reorderCategory({ activeRepoId, hasSecondary, draggedName, draggedType, draggedParent, targetName, targetType, targetParent, position, type });
-
-      dragInfo = null;
-
-      // Refresh UI
-      loadLabels(activeRepoId, task, type, title);
-    });
-
   } else { // not for the order-labels-page
     // edit + delete buttons
     const editBtn = document.createElement("button");
@@ -9773,7 +10246,7 @@ function createCategoryRow(name, icon, parentWrapper, block, activeRepoId, task,
       settingsMap[activeRepoId][type] = updatedCategories;
       settingsMap[activeRepoId].updatedAt = Date.now();
       await saveLocalJsonData("ledger-settings.json", settingsMap);
-      await smartSync(selectedRepos, token, { push: true, syncLedgerData: true, repoId: activeRepoId });
+      queueSyncChange({ repoId: activeRepoId }, `删除分类：${name}`, `Deleted category: ${name}`);
 
       loadLabels(activeRepoId, task, type, title);
     });
@@ -9784,6 +10257,7 @@ function createCategoryRow(name, icon, parentWrapper, block, activeRepoId, task,
       startX = e.touches[0].clientX;
     });
     btn.addEventListener("touchend", e => {
+      if (rowContent.classList.contains("card-sort-source")) return;
       const endX = e.changedTouches[0].clientX;
       if (startX - endX > 50) {
         // Remove "has-actions" from any wrapper
@@ -9802,19 +10276,8 @@ function createCategoryRow(name, icon, parentWrapper, block, activeRepoId, task,
       }
     });
 
-    let pressTimer;
-    let longPress = false;
-    let isDragging = false;
-
     // RIGHT CLICK
     btn.addEventListener("contextmenu", e => {
-      if (longPress) {
-        // ignore the click triggered after long press
-        longPress = false;
-        e.preventDefault();
-        return;
-      }
-
       e.preventDefault();
       const isVisible = categoryWrapper.classList.contains("has-actions");
       if (isVisible) {
@@ -9836,104 +10299,57 @@ function createCategoryRow(name, icon, parentWrapper, block, activeRepoId, task,
 
     // LEFT CLICK
     btn.addEventListener("click", e => {
-      if (longPress) {
-        // ignore the click triggered after long press
-        longPress = false;
-        return;
-      }
-
       e.preventDefault();
       hideActions(categoryWrapper, editBtn, deleteBtn);
     });
-
-    // LONG PRESS
-    btn.addEventListener("mousedown", () => {
-      longPress = false;
-
-      pressTimer = setTimeout(() => {
-        if (isDragging) return; // prevent long press during drag
-
-        longPress = true;
-
-        // Clear any existing actions
-        block.querySelectorAll(".has-actions").forEach(w => w.classList.remove("has-actions"));
-        block.querySelectorAll(".show").forEach(b => b.classList.remove("show"));
-
-        showActions(categoryWrapper, editBtn, deleteBtn);
-      }, 600);
-    });
-
-    btn.addEventListener("mouseup", () => clearTimeout(pressTimer));
-    btn.addEventListener("mouseleave", () => clearTimeout(pressTimer));
-
-    let lastPointerType = "mouse";
-
-    btn.addEventListener("pointerdown", e => {
-      lastPointerType = e.pointerType; // "mouse" | "touch" | "pen"
-    });
-
-    // === Dragging ===
-    btn.setAttribute("draggable", true);
-
-    btn.addEventListener("dragstart", e => {
-      if (lastPointerType !== "mouse") {
-        e.preventDefault();
-        return; // skip drag on touch or pen 
-      }
-
-      isDragging = true; // mark drag started 
-      clearTimeout(pressTimer); // cancel long press immediately 
-      longPress = false; // ensure no long-press logic fires
-
-      if (!isSecondary) {
-        block.querySelectorAll(".secondary-wrapper").forEach(w => {
-          w.style.display = "none";
-        });
-      }
-
-      // On dragstart, store what is being dragged
-      e.dataTransfer.setData("drag-name", btn.dataset.name);
-      e.dataTransfer.setData("drag-type", btn.dataset.type);
-      e.dataTransfer.setData("drag-parent", btn.dataset.parentName);
-
-      btn.classList.add("dragging");
-    });
-
-    btn.addEventListener("dragover", e => {
-      if (lastPointerType !== "mouse") return;
-      e.preventDefault(); // required
-    });
-
-    btn.addEventListener("drop", async e => {
-      if (lastPointerType !== "mouse") return;
-      e.preventDefault();
-
-      const draggedName = e.dataTransfer.getData("drag-name");
-      const draggedType = e.dataTransfer.getData("drag-type");   // "primary" | "secondary"
-      const draggedParent = e.dataTransfer.getData("drag-parent"); // primary name for secondary
-
-      const targetName = btn.dataset.name;
-      const targetType = btn.dataset.type;                      // "primary" | "secondary"
-      const targetParent = btn.dataset.parentName;                // primary name for secondary
-
-      const rect = btn.getBoundingClientRect();
-      const dropY = e.clientY;
-      const midpoint = rect.top + rect.height / 2;
-      const position = dropY < midpoint ? "before" : "after";
-
-      // Enforce rules
-      if (draggedType === "primary" && targetType === "secondary") return;
-      if (draggedName === targetName) return;
-      if (!targetName) return;
-
-      reorderCategory({ activeRepoId, hasSecondary, draggedName, draggedType, draggedParent, targetName, targetType, targetParent, position, type })
-
-      isDragging = false;
-      btn.classList.remove("dragging");
-
-      loadLabels(activeRepoId, task, type, title);
-    });
   }
+
+  attachCardSorting(rowContent, {
+    list: block,
+    selector: ".primary-category-row[data-name], .secondary-category-row[data-name]",
+    allowInside: (source, target) => hasSecondary && target.dataset.type === "primary" &&
+      (isSecondary || !source.parentElement.querySelector(".secondary-category-row")),
+    canStart: e => !e.target.closest("input, .label-edit-btn, .label-delete-btn"),
+    shrinkInside: !hasSecondary,
+    previewInside: isSecondary,
+    dragClass: hasSecondary && !isSecondary ? "card-sort-primary-drag" : null,
+    getHighlight: hasSecondary ? (source, target, position) => {
+      if (isSecondary) {
+        const primary = target.dataset.type === "primary"
+          ? target : target.parentElement.parentElement.querySelector(":scope > .primary-category-row[data-name]");
+        return { element: primary, classes: ["card-sort-category-parent"] };
+      }
+      return position === "inside" ? { element: target, classes: ["card-sort-inside"] } : null;
+    } : null,
+    getUnit: item => [item.parentElement],
+    getPlacement: (source, target, position) => {
+      const sourceWrapper = source.parentElement;
+      const targetWrapper = target.parentElement;
+      if (source.dataset.type === "primary" && target.dataset.type === "secondary") return null;
+      if (source.dataset.type === "primary" && position === "inside") {
+        if (sourceWrapper.querySelector(".secondary-category-row")) return null;
+        return { parent: targetWrapper, before: null };
+      }
+      if (source.dataset.type === "secondary" && target.dataset.type === "primary") {
+        return { parent: targetWrapper, before: target.nextSibling };
+      }
+      return {
+        parent: targetWrapper.parentNode,
+        before: position === "before" ? targetWrapper : targetWrapper.nextSibling
+      };
+    },
+    onDrop: async (target, position) => {
+      await reorderCategory({
+        activeRepoId, hasSecondary, draggedName: name,
+        draggedType: isSecondary ? "secondary" : "primary", draggedParent: parentName,
+        targetName: target.dataset.name, targetType: target.dataset.type,
+        targetParent: target.dataset.parentName, position, type
+      });
+      if (latestPage === task && latestOptions?.activeRepoId === activeRepoId && latestOptions?.type === type) {
+        await loadLabels(activeRepoId, task, type, title);
+      }
+    }
+  });
 
   return [rowContent, categoryWrapper];
 }
@@ -9950,106 +10366,141 @@ async function reorderCategory({
   position,
   type
 }) {
-  // Categories now come from settingsMap
-  const categories = settingsMap[activeRepoId][type];
-
-  if (!categories) return false;
-
-  // ============================================================
-  // PRIMARY + SECONDARY STRUCTURE
-  // ============================================================
-  if (hasSecondary) {
-
-    // ------------------------------------------------------------
-    // PRIMARY MOVE
-    // ------------------------------------------------------------
+  const zh = currentLang === "zh";
+  const settings = settingsMap[activeRepoId];
+  if (!settings || !Array.isArray(settings[type])) {
+    throw new Error(zh ? "无法读取分类，请刷新后重试。" : "Categories are unavailable. Refresh and try again.");
+  }
+  const categories = structuredClone(settings[type]);
+  const invalid = () => { throw new Error(zh ? "无法移动该分类，请检查分类层级和数据。" : "Cannot move this category. Check its hierarchy and data."); };
+  let migration = null;
+  if (!hasSecondary) {
+    const source = categories.find(item => item.name === draggedName);
+    const target = categories.find(item => item.name === targetName);
+    if (!source || !target || source === target) return invalid();
+    categories.splice(categories.indexOf(source), 1);
+    categories.splice(categories.indexOf(target) + (position === "after" ? 1 : 0), 0, source);
+  } else {
+    const names = categories.flatMap(item => [item.primary, ...(item.secondaries || []).map(sub => sub.name)]);
+    if (names.filter(value => value === draggedName).length !== 1 ||
+        names.filter(value => value === targetName).length !== 1) return invalid();
+    const sourceParent = categories.find(item => item.primary === (draggedType === "primary" ? draggedName : draggedParent));
+    const destination = categories.find(item => item.primary === (targetType === "primary" ? targetName : targetParent));
+    if (!sourceParent || !destination || draggedName === targetName ||
+        !Array.isArray(sourceParent.secondaries) || !Array.isArray(destination.secondaries)) return invalid();
     if (draggedType === "primary") {
-      const oldIndex = categories.findIndex(p => p.primary === draggedName);
-      if (oldIndex === -1) return false;
-
-      const draggedObj = categories.splice(oldIndex, 1)[0];
-
-      let newIndex = categories.findIndex(p => p.primary === targetName);
-      if (newIndex === -1) return false;
-
-      if (position === "after") newIndex++;
-
-      categories.splice(newIndex, 0, draggedObj);
-
-      settingsMap[activeRepoId][type] = categories;
-      settingsMap[activeRepoId].updatedAt = Date.now();
-      await saveLocalJsonData("ledger-settings.json", settingsMap);
-      await smartSync(selectedRepos, token, { push: true, syncLedgerData: true, repoId: activeRepoId });
-      return true;
-    }
-
-    // ------------------------------------------------------------
-    // SECONDARY MOVE
-    // ------------------------------------------------------------
-    if (draggedType === "secondary") {
-      const fromPrimary = categories.find(p => p.primary === draggedParent);
-      if (!fromPrimary) return false;
-
-      const fromArr = fromPrimary.secondaries;
-      const oldIndex = fromArr.findIndex(s => s.name === draggedName);
-      if (oldIndex === -1) return false;
-
-      const draggedObj = fromArr.splice(oldIndex, 1)[0];
-
-      // Dropped onto a primary → insert at beginning
-      if (targetType === "primary") {
-        const toPrimary = categories.find(p => p.primary === targetName);
-        if (!toPrimary) return false;
-
-        toPrimary.secondaries.splice(0, 0, draggedObj);
-
-        settingsMap[activeRepoId][type] = categories;
-        settingsMap[activeRepoId].updatedAt = Date.now();
-        await saveLocalJsonData("ledger-settings.json", settingsMap);
-        await smartSync(selectedRepos, token, { push: true, syncLedgerData: true, repoId: activeRepoId });
-        return true;
+      if (targetType !== "primary") return invalid();
+      if (position === "inside") {
+        if (sourceParent.secondaries.length) {
+          throw new Error(zh ? "有二级分类的一级分类不能移入其他分类。" : "A category with subcategories cannot be moved inside another category.");
+        }
+        migration = { oldPrimary: draggedName, oldSecondary: null, newPrimary: destination.primary, newSecondary: draggedName, primaryIcon: destination.icon, secondaryIcon: sourceParent.icon };
+        categories.splice(categories.indexOf(sourceParent), 1);
+        const moved = { ...sourceParent, name: sourceParent.primary };
+        delete moved.primary;
+        delete moved.secondaries;
+        destination.secondaries.push(moved);
+      } else {
+        categories.splice(categories.indexOf(sourceParent), 1);
+        categories.splice(categories.indexOf(destination) + (position === "after" ? 1 : 0), 0, sourceParent);
       }
-
-      // Dropped onto another secondary
-      const toPrimary = categories.find(p => p.primary === targetParent);
-      if (!toPrimary) return false;
-
-      const toArr = toPrimary.secondaries;
-
-      let newIndex = toArr.findIndex(s => s.name === targetName);
-      if (newIndex === -1) return false;
-
-      if (position === "after") newIndex++;
-
-      toArr.splice(newIndex, 0, draggedObj);
-
-      settingsMap[activeRepoId][type] = categories;
-      settingsMap[activeRepoId].updatedAt = Date.now();
-      await saveLocalJsonData("ledger-settings.json", settingsMap);
-      await smartSync(selectedRepos, token, { push: true, syncLedgerData: true, repoId: activeRepoId });
-      return true;
+    } else {
+      const source = sourceParent.secondaries.find(item => item.name === draggedName);
+      if (!source) return invalid();
+      let target = null;
+      if (targetType === "secondary") {
+        target = destination.secondaries.find(item => item.name === targetName);
+        if (!target || target === source) return invalid();
+      }
+      if (sourceParent !== destination) {
+        migration = { oldPrimary: sourceParent.primary, oldSecondary: source.name, newPrimary: destination.primary, newSecondary: source.name, primaryIcon: destination.icon, secondaryIcon: source.icon };
+      }
+      sourceParent.secondaries.splice(sourceParent.secondaries.indexOf(source), 1);
+      const index = target ? destination.secondaries.indexOf(target) + (position === "after" ? 1 : 0) : 0;
+      destination.secondaries.splice(index, 0, source);
     }
   }
 
-  // ============================================================
-  // FLAT LIST (no secondary structure)
-  // ============================================================
-  const oldIndex = categories.findIndex(item => item.name === draggedName);
-  if (oldIndex === -1) return false;
-
-  const draggedObj = categories.splice(oldIndex, 1)[0];
-
-  let newIndex = categories.findIndex(item => item.name === targetName);
-  if (newIndex === -1) return false;
-
-  if (position === "after") newIndex++;
-
-  categories.splice(newIndex, 0, draggedObj);
-
-  settingsMap[activeRepoId][type] = categories;
-  settingsMap[activeRepoId].updatedAt = Date.now();
-  await saveLocalJsonData("ledger-settings.json", settingsMap);
-  await smartSync(selectedRepos, token, { push: true, syncLedgerData: true, repoId: activeRepoId });
+  const flow = type === "expense-categories" ? "expense" : "income";
+  const updates = [];
+  const originalSettings = structuredClone(settings);
+  const originalLog = migration ? structuredClone(localLogMap[activeRepoId] || []) : null;
+  const originalEntries = [];
+  if (migration) {
+    const entries = localLedgerDataMap[activeRepoId];
+    if (!entries) return invalid();
+    for (const [key, entry] of Object.entries(entries)) {
+      if (entry.type !== flow || entry.primaryCategory !== migration.oldPrimary) continue;
+      if (migration.oldSecondary === null && entry.secondaryCategory) {
+        throw new Error(zh ? "该一级分类有历史二级分类账目，请先检查账目后再移动。" : "This category has entries with historical subcategories. Check them before moving it.");
+      }
+      if (migration.oldSecondary !== null && entry.secondaryCategory !== migration.oldSecondary) continue;
+      updates.push([key, { ...entry, primaryCategory: migration.newPrimary, secondaryCategory: migration.newSecondary, lastModifiedTimestamp: getFormattedTime() }]);
+    }
+    const defaults = settings.defaults?.[flow];
+    if (migration.oldSecondary === null && defaults?.primary === migration.oldPrimary && defaults.secondary) return invalid();
+    const message = zh
+      ? `移动“${draggedName}”将同时更新 ${updates.length} 笔历史账目和相关默认分类。是否继续？`
+      : `Moving "${draggedName}" will update ${updates.length} entries and any matching default category. Continue?`;
+    if (!confirm(message)) return false;
+    if (defaults?.primary === migration.oldPrimary &&
+        (migration.oldSecondary === null || defaults.secondary === migration.oldSecondary)) {
+      Object.assign(defaults, { primary: migration.newPrimary, secondary: migration.newSecondary, primaryIcon: migration.primaryIcon || "", secondaryIcon: migration.secondaryIcon || "" });
+    }
+    for (const [key, entry] of updates) {
+      originalEntries.push([key, entries[key]]);
+      entries[key] = entry;
+    }
+    localLogMap[activeRepoId] ||= [];
+    for (const [, entry] of updates) localLogMap[activeRepoId].push({ mode: "overwrite", newEntry: entry, entryId: entry.entryId, timestamp: Date.now() });
+    localLogMap[activeRepoId] = localLogMap[activeRepoId].slice(-1000);
+  }
+  settings[type] = categories;
+  settings.updatedAt = Math.max(Date.now(), (settings.updatedAt || 0) + 1);
+  const expectedDefaults = migration ? JSON.stringify(settings.defaults?.[flow]) : null;
+  try {
+    if (migration) {
+      await saveLocalJsonData("localLedgerDataMap.json", localLedgerDataMap);
+      await saveLocalJsonData("localLogMap.json", localLogMap);
+    }
+    await saveLocalJsonData("ledger-settings.json", settingsMap);
+  } catch (error) {
+    settingsMap[activeRepoId] = originalSettings;
+    if (migration) {
+      for (const [key, entry] of originalEntries) localLedgerDataMap[activeRepoId][key] = entry;
+      localLogMap[activeRepoId] = originalLog;
+    }
+    try {
+      if (migration) {
+        await saveLocalJsonData("localLedgerDataMap.json", localLedgerDataMap);
+        await saveLocalJsonData("localLogMap.json", localLogMap);
+      }
+      await saveLocalJsonData("ledger-settings.json", settingsMap);
+    } catch (rollbackError) {
+      console.error("Failed to restore category data after save failure", rollbackError);
+      throw new Error(zh ? "分类保存和本地恢复均失败，请立即检查账目及备份。" : "Saving and restoring category data failed. Check the ledger and backups immediately.");
+    }
+    throw error;
+  }
+  queueSyncChange({ repoId: activeRepoId }, `调整分类：${draggedName}`, `Moved category: ${draggedName}`);
+  if (JSON.stringify(settingsMap[activeRepoId]?.[type]) !== JSON.stringify(categories) ||
+      (migration && JSON.stringify(settingsMap[activeRepoId]?.defaults?.[flow]) !== expectedDefaults) ||
+      updates.some(([key, entry]) => JSON.stringify(localLedgerDataMap[activeRepoId]?.[key]) !== JSON.stringify(entry))) {
+    throw new Error(zh ? "同步覆盖了分类或账目更改，请检查同步状态。" : "Sync overwrote the category or entry changes. Check sync status.");
+  }
+  if (migration) {
+    for (const draft of [workspace.create, ...Object.values(workspace.transactions)]) {
+      const value = draft?.[flow];
+      if (value?.repoId === activeRepoId && value.primaryCategory === migration.oldPrimary &&
+          (migration.oldSecondary === null || value.secondaryCategory === migration.oldSecondary)) {
+        value.primaryCategory = migration.newPrimary;
+        value.secondaryCategory = migration.newSecondary;
+        value.primaryCategoryIcon = migration.primaryIcon || "";
+        value.secondaryCategoryIcon = migration.secondaryIcon || "";
+        value.catInnerHTML = `${migration.newPrimary} &gt; ${migration.newSecondary}`;
+      }
+    }
+  }
   return true;
 }
 
@@ -10260,11 +10711,13 @@ function syncPageStackLayout(enteringPage = null, animateEntry = false) {
   const pagesWrapper = document.getElementById("pages-wrapper");
   if (!pagesWrapper) return;
 
+  const wasStackLayout = pagesWrapper.classList.contains("page-stack-layout");
   const maxVisiblePages = Math.min(4, Math.max(1, Math.floor(pagesWrapper.clientWidth / 360)));
   const pageEntries = new Map();
   const layoutStack = pageStackDeparting ? historyStack.slice(0, -1) : historyStack;
   layoutStack.forEach(([pageName], historyIndex) => {
     const element = getStackPageElement(pageName);
+    if (element?.id === "transaction-page" && layoutStack[historyIndex][4] !== transactionRenderedHistoryId) return;
     if (element) {
       const entry = pageEntries.get(element);
       if (entry) {
@@ -10287,10 +10740,20 @@ function syncPageStackLayout(enteringPage = null, animateEntry = false) {
     visiblePages.splice(0, visiblePages.length, ...visiblePages.filter(({ element }) => element === activeElement));
   }
   const visibleElements = new Set(visiblePages.map(({ element }) => element));
+  const transactionPage = document.getElementById("transaction-page");
+  if (openSelector && !visibleElements.has(transactionPage) && pageStackDeparting !== transactionPage) {
+    closeSelector();
+  }
 
   const isStackLayout = visiblePages.length > 1 || !!pageStackDeparting || (focused && pageEntries.size > 1);
   pagesWrapper.classList.toggle("page-stack-layout", isStackLayout);
   document.body.classList.toggle("page-stack-layout", isStackLayout);
+  if (isStackLayout || wasStackLayout) {
+    const homePage = document.getElementById("home-page");
+    document.getElementById("home-nav").style.display = visibleElements.has(homePage) || pageStackDeparting === homePage ? "flex" : "none";
+    document.getElementById("transaction-nav").style.display = visibleElements.has(transactionPage) || pageStackDeparting === transactionPage ? "flex" : "none";
+    requestAnimationFrame(updateNavScrollPadding);
+  }
 
   if (!pageStackDeparting) {
     const focusButton = document.getElementById("focus-page-btn");
@@ -10416,6 +10879,7 @@ async function setLanguage(lang, sync = true) {
     .forEach(el => el.textContent = t.account);
   document.querySelectorAll('.transaction-time-title')
     .forEach(el => el.textContent = t.time);
+  document.getElementById("today-btn").textContent = t.today;
   document.getElementById("now-btn").textContent = t.now;
   document.querySelectorAll('.selector-close')
     .forEach(el => el.textContent = t.dismiss);
@@ -10511,7 +10975,7 @@ async function setLanguage(lang, sync = true) {
     personalSettings.language = currentLang;
     personalSettings.updatedAt = Date.now();
     await saveLocalJsonData("ledger-personal-settings.json", personalSettings);
-    await smartSync(selectedRepos, token, { push: true, syncPersonalSettings: true });
+    queueSyncChange({ syncPersonalSettings: true }, `更改语言：${lang}`, `Changed language: ${lang}`);
   }
 }
 window.setLanguage = setLanguage;
@@ -10556,7 +11020,7 @@ async function adjustFontsize(delta, sync = true) {
     }
     personalSettings.updatedAt = Date.now();
     await saveLocalJsonData("ledger-personal-settings.json", personalSettings);
-    await smartSync(selectedRepos, token, { push: true, syncPersonalSettings: true });
+    queueSyncChange({ syncPersonalSettings: true }, `更改字体大小：${newSize}`, `Changed font size: ${newSize}`);
   }
 }
 
@@ -10594,7 +11058,7 @@ function openColorPicker() {
       personalSettings.themeColor = chosenColor;
       personalSettings.updatedAt = Date.now();
       await saveLocalJsonData("ledger-personal-settings.json", personalSettings);
-      await smartSync(selectedRepos, token, { push: true, syncPersonalSettings: true });
+      queueSyncChange({ syncPersonalSettings: true }, `更改主题颜色：${chosenColor}`, `Changed theme color: ${chosenColor}`);
     }, 500); // adjust delay as needed
   };
 }
@@ -10614,10 +11078,10 @@ async function resetThemeColor() {
   applyThemeColor(defaultColor);
 
   const personalSettings = await loadLocalJsonData("ledger-personal-settings.json", null);
-  personalSettings.themeColor = chosenColor;
+  personalSettings.themeColor = defaultColor;
   personalSettings.updatedAt = Date.now();
   await saveLocalJsonData("ledger-personal-settings.json", personalSettings);
-  await smartSync(selectedRepos, token, { push: true, syncPersonalSettings: true });
+  queueSyncChange({ syncPersonalSettings: true }, "重置主题颜色", "Reset theme color");
 }
 window.resetThemeColor = resetThemeColor;
 
@@ -10778,7 +11242,7 @@ async function saveHomeImages() {
   personalSettings.homeImages = newPaths;
   personalSettings.updatedAt = Date.now();
   await saveLocalJsonData("ledger-personal-settings.json", personalSettings);
-  await smartSync(selectedRepos, token, { push: true, syncPersonalSettings: true, syncHomeImages: true });
+  queueSyncChange({ syncPersonalSettings: true }, "更新首页图片", "Updated home images");
 
   displayHomeImage();
 }
@@ -10867,8 +11331,8 @@ async function getFilteredEntries({
 
   let from = dateFrom ? dateFrom + " 00:00:00" : null;
   let to = dateTo ? dateTo + " 23:59:59" : null;
-  if (from) from = new Date(from).getTime();
-  if (to) to = new Date(to).getTime();
+  if (from) from = new Date(from.replace(" ", "T")).getTime();
+  if (to) to = new Date(to.replace(" ", "T")).getTime();
 
   // ------------------------------------------------------------
   // Load entries from each repo's local JSON data
@@ -10890,7 +11354,7 @@ async function getFilteredEntries({
   // Apply filters
   // ------------------------------------------------------------
   return allEntries.filter(e => {
-    const t = new Date(e.transactionTime).getTime();
+    const t = new Date(e.transactionTime.replace(" ", "T")).getTime();
 
     if (from && t < from) return false;
 
@@ -11042,7 +11506,7 @@ function formatDateLocalized(dateStr, showYear = true) {
   if (!dateStr) return "";
 
   const [y, m, d] = dateStr.split("-").map(Number);
-  const date = new Date(y, m - 1, d); // local, no timezone shift
+  const date = makeLocalDate(y, m, d);
 
   const year = date.getFullYear();
   const month = date.getMonth() + 1;
@@ -11269,6 +11733,39 @@ const kanbanLayoutObserver = new ResizeObserver(scheduleKanbanLayout);
 document.fonts.ready.then(scheduleKanbanLayout);
 document.fonts.addEventListener("loadingdone", scheduleKanbanLayout);
 
+function getKanbanOrder(settings) {
+  const defaultOrder = [0, 3, 1, 2];
+  if (settings?.kanbanOrder == null) return defaultOrder;
+  const order = settings.kanbanOrder;
+  if (Array.isArray(order) && order.length === defaultOrder.length &&
+      new Set(order).size === defaultOrder.length && order.every(index => defaultOrder.includes(index))) return order;
+  console.warn("Invalid saved kanban order", order);
+  return defaultOrder;
+}
+
+async function reorderKanbanCards(source, target, position) {
+  const settings = await loadLocalJsonData("ledger-personal-settings.json", null);
+  if (!settings) throw new Error(currentLang === "zh" ? "无法读取个人设置。" : "Personal settings are unavailable.");
+  const order = [...getKanbanOrder(settings)];
+  const sourceIndex = Number(source.dataset.kanbanIndex);
+  const targetIndex = Number(target.dataset.kanbanIndex);
+  order.splice(order.indexOf(sourceIndex), 1);
+  order.splice(order.indexOf(targetIndex) + (position === "after" ? 1 : 0), 0, sourceIndex);
+  settings.kanbanOrder = order;
+  settings.updatedAt = Math.max(Date.now(), (settings.updatedAt || 0) + 1);
+  await saveLocalJsonData("ledger-personal-settings.json", settings);
+  queueSyncChange({ syncPersonalSettings: true }, "调整首页看板顺序", "Reordered home overview cards");
+  const synced = await loadLocalJsonData("ledger-personal-settings.json", null);
+  if (JSON.stringify(synced?.kanbanOrder) !== JSON.stringify(order)) {
+    throw new Error(currentLang === "zh" ? "同步覆盖了看板顺序，请检查同步状态。" : "Sync overwrote the overview order. Check sync status.");
+  }
+  const list = document.getElementById("home-kanban-list");
+  for (const index of order) {
+    const row = list.querySelector(`.kanban-row[data-kanban-index="${index}"]`);
+    if (row) list.appendChild(row);
+  }
+}
+
 async function updateKanbanRow(title, kanbanIndex, filters) {
   const t = translations[currentLang];
 
@@ -11339,8 +11836,14 @@ async function updateKanbanRow(title, kanbanIndex, filters) {
     row = document.createElement("div");
     row.className = "kanban-row";
     row.dataset.kanbanIndex = kanbanIndex;
+    attachCardSorting(row, {
+      list,
+      selector: ".kanban-row",
+      getHighlight: () => null,
+      onDrop: (target, position) => reorderKanbanCards(row, target, position)
+    });
   }
-  const kanbanOrder = [0, 3, 1, 2];
+  const kanbanOrder = getKanbanOrder(await loadLocalJsonData("ledger-personal-settings.json", null));
   const order = kanbanOrder.indexOf(kanbanIndex);
   const next = [...list.querySelectorAll(".kanban-row")].find(item =>
     item !== row && kanbanOrder.indexOf(Number(item.dataset.kanbanIndex)) > order);
@@ -11689,7 +12192,7 @@ async function setColorScheme(scheme, sync = true) {
     personalSettings.colorScheme = scheme;
     personalSettings.updatedAt = Date.now();
     await saveLocalJsonData("ledger-personal-settings.json", personalSettings);
-    await smartSync(selectedRepos, token, { push: true, syncPersonalSettings: true });
+    queueSyncChange({ syncPersonalSettings: true }, `更改配色方案：${scheme}`, `Changed color scheme: ${scheme}`);
   }
 }
 window.setColorScheme = setColorScheme;
@@ -11975,6 +12478,7 @@ async function githubListDirectory(repoName, path, token) {
   });
 
   if (res.status === 404) return []; // directory doesn't exist
+  if (!res.ok) throw new Error(`GitHub directory read failed (${res.status}): ${repoName}/${path}`);
   return await res.json();
 }
 
@@ -11984,13 +12488,14 @@ async function githubDeleteIfExists(repoName, path, token) {
   });
 
   if (res.status === 404) return;
+  if (!res.ok) throw new Error(`GitHub read before deletion failed (${res.status}): ${repoName}/${path}`);
 
   const file = await res.json();
   await githubDeleteFile(repoName, path, file.sha, token);
 }
 
 async function githubDeleteFile(repoName, path, sha, token) {
-  await fetch(`https://api.github.com/repos/${repoName}/contents/${path}`, {
+  const res = await fetch(`https://api.github.com/repos/${repoName}/contents/${path}`, {
     method: "DELETE",
     headers: {
       Authorization: `Bearer ${token}`,
@@ -12001,6 +12506,7 @@ async function githubDeleteFile(repoName, path, sha, token) {
       sha
     })
   });
+  if (!res.ok) throw new Error(`GitHub deletion failed (${res.status}): ${repoName}/${path}`);
 }
 
 async function fetchUserRepos(token) {
@@ -12162,7 +12668,10 @@ function isUrl(string) {
 }
 
 function createList(col, values) {
+  clearTimeout(col._settleTimer);
   col.innerHTML = ""; // clear existing items
+  const cyclic = col.matches("#datetime-selector .month-col, #datetime-selector .day-col, #datetime-selector .hour-col, #datetime-selector .minute-col");
+  col._cycleLength = cyclic ? values.length : 0;
 
   values.forEach(v => {
     const div = document.createElement("div");
@@ -12215,20 +12724,149 @@ function createList(col, values) {
       col.appendChild(div);
     }
   });
+
+  if (col._cycleLength) {
+    // Three identical runs allow a seamless wrap before recentering on the middle run.
+    const items = [...col.children];
+    for (let copy = 0; copy < 2; copy++) {
+      items.forEach(item => col.appendChild(item.cloneNode(true)));
+    }
+  }
 }
 
-/* Snap after scroll stops */
-function ScrollToSelectItem(col, value = null, id = null) {
-  // Helper to update selection
-  function selectItem(item) {
-    if (!item) return;
-    [...col.querySelectorAll(".dt-item")].forEach(i => i.classList.remove("selected"));
-    item.classList.add("selected");
-    item.scrollIntoView({ block: "center", behavior: "smooth" });
+function centerSelectorItem(col, item, behavior = "instant") {
+  if (!item || !col.clientHeight) return;
+  col.parentElement.style.setProperty("--selector-highlight-height", `${item.offsetHeight}px`);
+  const top = col.scrollTop + item.getBoundingClientRect().top - col.getBoundingClientRect().top
+    - (col.clientHeight - item.offsetHeight) / 2;
+  col.scrollTo({ top, behavior });
+}
+
+function runWhenSelectorSettles(col, callback) {
+  let previousScrollTop = col.scrollTop;
+  const check = () => {
+    if (Math.abs(col.scrollTop - previousScrollTop) > 0.5) {
+      previousScrollTop = col.scrollTop;
+      col._settleTimer = setTimeout(check, 100);
+    } else {
+      callback();
+    }
+  };
+  col._settleTimer = setTimeout(check, 350);
+}
+
+function trimYearRange(col) {
+  const selected = col.querySelector(".dt-item.selected");
+  if (!selected) return;
+  const year = Number(selected.textContent);
+  const previousTop = selected.getBoundingClientRect().top;
+  [...col.children].forEach(item => {
+    if (Math.abs(Number(item.textContent) - year) > 50) item.remove();
+  });
+  col.scrollTo({ top: col.scrollTop + selected.getBoundingClientRect().top - previousTop, behavior: "instant" });
+}
+
+function ensureYearRange(col, year, replace = false) {
+  const minYear = 1;
+  const maxYear = 9999;
+  const target = Math.max(minYear, Math.min(maxYear, year));
+  let first = col.firstElementChild;
+  let last = col.lastElementChild;
+  if (!first || (replace && (target < Number(first.textContent) || target > Number(last.textContent)))) {
+    createList(col, []);
+    first = last = null;
   }
 
-  // If a value was passed in, find the matching item
-  const items = [...col.querySelectorAll(".dt-item")];
+  const selected = col.querySelector(".dt-item.selected");
+  const previousTop = selected?.getBoundingClientRect().top;
+  let start = first ? Number(first.textContent) : target;
+  let end = last ? Number(last.textContent) : target - 1;
+  const desiredStart = Math.max(minYear, target - 50);
+  const desiredEnd = Math.min(maxYear, target + 50);
+  if ((desiredStart < start && target - start < 10) || !first) {
+    for (let yearValue = start - 1; yearValue >= desiredStart; yearValue--) {
+      const item = document.createElement("div");
+      item.className = "dt-item";
+      item.textContent = yearValue;
+      col.prepend(item);
+    }
+    start = desiredStart;
+  }
+  if ((desiredEnd > end && end - target < 10) || !last) {
+    for (let yearValue = end + 1; yearValue <= desiredEnd; yearValue++) {
+      const item = document.createElement("div");
+      item.className = "dt-item";
+      item.textContent = yearValue;
+      col.appendChild(item);
+    }
+  }
+  if (selected && previousTop !== undefined) {
+    col.scrollTo({ top: col.scrollTop + selected.getBoundingClientRect().top - previousTop, behavior: "instant" });
+  }
+}
+
+function ScrollToSelectItem(col, value = null, id = null, behavior = "instant") {
+  function normalizeCycle() {
+    const count = col._cycleLength;
+    const items = [...col.querySelectorAll(".dt-item")];
+    const selected = col.querySelector(".dt-item.selected");
+    const index = items.indexOf(selected);
+    if (!count || index < 0 || (index >= count && index < count * 2)) return;
+    selected.classList.remove("selected");
+    const target = items[count + index % count];
+    target.classList.add("selected");
+    centerSelectorItem(col, target);
+  }
+
+  function selectItem(item, behavior = "smooth") {
+    if (!item) return;
+    if (col.classList.contains("year-col")) ensureYearRange(col, Number(item.textContent));
+    col.querySelector(".dt-item.selected")?.classList.remove("selected");
+    item.classList.add("selected");
+    centerSelectorItem(col, item, behavior);
+    clearTimeout(col._settleTimer);
+    if (col._cycleLength) {
+      runWhenSelectorSettles(col, normalizeCycle);
+    } else if (col.classList.contains("year-col") && col.children.length > 201) {
+      runWhenSelectorSettles(col, () => trimYearRange(col));
+    }
+  }
+
+  function moveSelection(steps) {
+    if (!steps) return;
+    let items = [...col.querySelectorAll(".dt-item")];
+    let index = items.indexOf(col.querySelector(".dt-item.selected"));
+    if (index < 0) return;
+    if (col.classList.contains("year-col")) {
+      const year = Math.max(1, Math.min(9999, Number(items[index].textContent) + steps));
+      ensureYearRange(col, year);
+      items = [...col.querySelectorAll(".dt-item")];
+      index = items.indexOf(col.querySelector(".dt-item.selected"));
+      steps = year - Number(items[index].textContent);
+    }
+    const count = col._cycleLength;
+    if (count) {
+      steps %= count;
+      if (index + steps < 0 || index + steps >= items.length) {
+        normalizeCycle();
+        items = [...col.querySelectorAll(".dt-item")];
+        index = items.indexOf(col.querySelector(".dt-item.selected"));
+      }
+    }
+    const targetIndex = Math.max(0, Math.min(items.length - 1, index + steps));
+    if (targetIndex !== index) {
+      selectItem(items[targetIndex]);
+      updateSelectorPreview(col);
+    }
+  }
+
+  if (col.classList.contains("year-col") && typeof value === "number") {
+    ensureYearRange(col, value, behavior !== "smooth");
+  }
+  const allItems = [...col.querySelectorAll(".dt-item")];
+  const items = col._cycleLength
+    ? allItems.slice(col._cycleLength, col._cycleLength * 2)
+    : allItems;
 
   let target;
 
@@ -12256,13 +12894,21 @@ function ScrollToSelectItem(col, value = null, id = null) {
     if (!target) target = items[0];
   }
 
-  if (target) selectItem(target);
+  if (target && col._cycleLength && behavior === "smooth") {
+    const selectedIndex = allItems.indexOf(col.querySelector(".dt-item.selected"));
+    if (selectedIndex >= 0) {
+      const matches = allItems.filter(item => item.textContent === target.textContent);
+      target = matches.reduce((closest, item) =>
+        Math.abs(allItems.indexOf(item) - selectedIndex) < Math.abs(allItems.indexOf(closest) - selectedIndex)
+          ? item : closest);
+    }
+  }
+  if (target) selectItem(target, behavior);
 
   // Initialize state on the element
   col._touchMoved = false;
   col._wheelDelta = 0;
   col._touchStartY = 0;
-  col._touchStartTime = 0;
   col._lastStep = 0;
 
   // Remove old listeners if they exist
@@ -12287,23 +12933,24 @@ function ScrollToSelectItem(col, value = null, id = null) {
 
     wheel: (e) => {
       e.preventDefault();
-      col._wheelDelta += e.deltaY;
-
-      const itemHeight = col.querySelector(".dt-item")?.offsetHeight || 40;
-      if (col._wheelDelta >= itemHeight) {
-        selectItem(col.querySelector(".dt-item.selected")?.nextElementSibling);
+      if (!e.deltaY) return;
+      if (e.deltaMode !== WheelEvent.DOM_DELTA_PIXEL) {
         col._wheelDelta = 0;
-      } else if (col._wheelDelta <= -itemHeight) {
-        selectItem(col.querySelector(".dt-item.selected")?.previousElementSibling);
-        col._wheelDelta = 0;
+        moveSelection(Math.sign(e.deltaY));
+        return;
       }
-      updateSelectorPreview(col);
+      if (Math.sign(col._wheelDelta) !== Math.sign(e.deltaY)) col._wheelDelta = 0;
+      col._wheelDelta += e.deltaY;
+      const itemHeight = col.querySelector(".dt-item")?.offsetHeight || 40;
+      if (Math.abs(col._wheelDelta) < itemHeight) return;
+      const step = Math.sign(col._wheelDelta);
+      col._wheelDelta = 0;
+      moveSelection(step);
     },
 
     touchstart: (e) => {
       col._touchMoved = false;
       col._touchStartY = e.touches[0].clientY;
-      col._touchStartTime = getFormattedTime();
       col._lastStep = 0;
     },
 
@@ -12313,40 +12960,17 @@ function ScrollToSelectItem(col, value = null, id = null) {
 
       const currentY = e.touches[0].clientY;
       const dy = currentY - col._touchStartY;
-      const dt = getFormattedTime() - col._touchStartTime;
-
       const itemHeight = col.querySelector(".dt-item")?.offsetHeight || 40;
-      const distanceSteps = dy / itemHeight;
-      const velocity = dy / dt;
-
-      const FAST = 0.5;
-      const DIST = itemHeight * 2;
-
-      let velocitySteps = 0;
-      if (Math.abs(velocity) > FAST && Math.abs(dy) > DIST) {
-        velocitySteps = velocity * 3;
-      }
-
-      const steps = Math.round(distanceSteps + velocitySteps);
+      const steps = Math.round(dy / itemHeight);
 
       if (steps !== col._lastStep) {
-        const items = [...col.querySelectorAll(".dt-item")];
-        const selected = col.querySelector(".dt-item.selected");
-        if (!selected) return;
-
-        let index = items.indexOf(selected);
-        let newIndex = index - (steps - col._lastStep);
-        newIndex = Math.max(0, Math.min(items.length - 1, newIndex));
-
-        selectItem(items[newIndex]);
+        moveSelection(col._lastStep - steps);
         col._lastStep = steps;
-        updateSelectorPreview(col);
       }
     },
 
     touchend: () => {
       col._touchStartY = 0;
-      col._touchStartTime = 0;
       col._lastStep = 0;
     }
   };
@@ -12358,17 +12982,15 @@ function ScrollToSelectItem(col, value = null, id = null) {
   col.addEventListener("touchend", col._handlers.touchend, { passive: false });
 }
 
+const selectorResizeObserver = new ResizeObserver(entries => {
+  entries.forEach(({ target }) => centerSelectorItem(target, target.querySelector(".dt-item.selected")));
+});
+document.querySelectorAll(".selector .dt-col").forEach(col => selectorResizeObserver.observe(col));
 
 function updateSelectorPreview(updatedCol) {
   if (!lastButton) return;
 
-  let subWorkspace = null;
-
-  if (latestPage.includes("create")) { // when creating an entry
-    subWorkspace = workspace.create;
-  } else {
-    subWorkspace = workspace.transactions[latestOptions.transactionId];
-  }
+  const subWorkspace = getRenderedTransactionWorkspace();
 
   const inputType = subWorkspace.inputType;
 
@@ -12400,7 +13022,7 @@ function updateSelectorPreview(updatedCol) {
     let hh = Number(hEl.textContent);
     let min = Number(minEl.textContent);
 
-    const dateObj = new Date(yyyy, mm - 1, dd, hh, min); // must use numbers
+    const dateObj = makeLocalDate(yyyy, mm, dd, hh, min, subWorkspace.inputTransactionTimeRaw.ss);
     const prefix = getDatePrefix(dateObj);
 
     subWorkspace.inputTransactionTimeRaw.yyyy = yyyy;
@@ -12409,7 +13031,7 @@ function updateSelectorPreview(updatedCol) {
     subWorkspace.inputTransactionTimeRaw.hh = hh;
     subWorkspace.inputTransactionTimeRaw.min = min;
 
-    yyyy = yyyy;
+    yyyy = String(yyyy).padStart(4, "0");
     mm = String(mm).padStart(2, "0");
     dd = String(dd).padStart(2, "0");
     hh = String(hh).padStart(2, "0");
@@ -12608,7 +13230,7 @@ function removeDatePrefix(text) {
   const hourCol = datetimeSelector.querySelector(".hour-col");
   const minuteCol = datetimeSelector.querySelector(".minute-col");
 
-  createList(yearCol, Array.from({ length: 2100 - 2010 + 1 }, (_, i) => 2010 + i));
+  ensureYearRange(yearCol, new Date().getFullYear());
   createList(monthCol, Array.from({ length: 12 }, (_, i) => i + 1));
   createList(hourCol, Array.from({ length: 24 }, (_, i) => i));
   createList(minuteCol, Array.from({ length: 60 }, (_, i) => i));
@@ -12626,20 +13248,16 @@ function initLedgerSelector() {
 }
 
 function updateDayColumn() {
-  let subWorkspace = null;
-
-  if (latestPage.includes("create")) { // when creating an entry
-    subWorkspace = workspace.create;
-  } else {
-    subWorkspace = workspace.transactions[latestOptions.transactionId];
-  }
+  const subWorkspace = getRenderedTransactionWorkspace();
 
   subWorkspace.inputTransactionTimeRaw.yyyy = getSelectedValue(datetimeSelector, ".year-col");
   subWorkspace.inputTransactionTimeRaw.mm = getSelectedValue(datetimeSelector, ".month-col");
 
   const days = daysInMonth(subWorkspace.inputTransactionTimeRaw.yyyy, subWorkspace.inputTransactionTimeRaw.mm);
   const dayCol = datetimeSelector.querySelector(".day-col");
-  createList(dayCol, Array.from({ length: days }, (_, i) => i + 1));
+  if (dayCol._cycleLength !== days) {
+    createList(dayCol, Array.from({ length: days }, (_, i) => i + 1));
+  }
 }
 
 function updateSecondaryColumn(lastButton, subWorkspace, secondaryCol) {
@@ -12745,18 +13363,46 @@ function getSelectedValue(selector, colName, strip = false) {
   return (/^-?\d+(\.\d+)?$/.test(text)) ? Number(text) : text;
 }
 
-function daysInMonth(year, month) {
-  return new Date(year, month, 0).getDate(); // elegant JS trick
+function makeLocalDate(year, month, day, hour = 0, minute = 0, second = 0) {
+  const date = new Date(0);
+  date.setFullYear(year, month - 1, day);
+  date.setHours(hour, minute, second, 0);
+  return date;
 }
 
-function clickToSetNow() {
-  let subWorkspace = null;
+function daysInMonth(year, month) {
+  return makeLocalDate(year, month + 1, 0).getDate();
+}
 
-  if (latestPage.includes("create")) { // when creating an entry
-    subWorkspace = workspace.create;
-  } else {
-    subWorkspace = workspace.transactions[latestOptions.transactionId];
+function selectWorkspaceDateTime(subWorkspace) {
+  const dayCol = datetimeSelector.querySelector(".day-col");
+  const previousDay = Number(dayCol.querySelector(".dt-item.selected")?.textContent);
+  const previousDayCount = dayCol._cycleLength;
+  ScrollToSelectItem(datetimeSelector.querySelector(".year-col"), subWorkspace.inputTransactionTimeRaw.yyyy, null, "smooth");
+  ScrollToSelectItem(datetimeSelector.querySelector(".month-col"), subWorkspace.inputTransactionTimeRaw.mm, null, "smooth");
+  updateDayColumn();
+  if (previousDay && previousDayCount !== dayCol._cycleLength) {
+    ScrollToSelectItem(dayCol, Math.min(previousDay, dayCol._cycleLength));
   }
+  ScrollToSelectItem(dayCol, subWorkspace.inputTransactionTimeRaw.dd, null, "smooth");
+  ScrollToSelectItem(datetimeSelector.querySelector(".hour-col"), subWorkspace.inputTransactionTimeRaw.hh, null, "smooth");
+  ScrollToSelectItem(datetimeSelector.querySelector(".minute-col"), subWorkspace.inputTransactionTimeRaw.min, null, "smooth");
+}
+
+function clickToSetToday() {
+  const subWorkspace = getRenderedTransactionWorkspace();
+  const today = new Date();
+  const raw = subWorkspace.inputTransactionTimeRaw;
+  raw.yyyy = today.getFullYear();
+  raw.mm = today.getMonth() + 1;
+  raw.dd = today.getDate();
+  selectWorkspaceDateTime(subWorkspace);
+  updateSelectorPreview(datetimeSelector.querySelector(".day-col"));
+}
+window.clickToSetToday = clickToSetToday;
+
+function clickToSetNow() {
+  const subWorkspace = getRenderedTransactionWorkspace();
 
   const inputType = subWorkspace.inputType;
 
@@ -12765,16 +13411,9 @@ function clickToSetNow() {
   let btn = document.querySelector(`#${activeForm} .selector-button[data-type='datetime']`);
   if (btn) setCurrentTime(btn, subWorkspace);
 
-  ScrollToSelectItem(datetimeSelector.querySelector(".year-col"), subWorkspace.inputTransactionTimeRaw.yyyy);
-  ScrollToSelectItem(datetimeSelector.querySelector(".month-col"), subWorkspace.inputTransactionTimeRaw.mm);
-  ScrollToSelectItem(datetimeSelector.querySelector(".day-col"), subWorkspace.inputTransactionTimeRaw.dd);
-  ScrollToSelectItem(datetimeSelector.querySelector(".hour-col"), subWorkspace.inputTransactionTimeRaw.hh);
-  ScrollToSelectItem(datetimeSelector.querySelector(".minute-col"), subWorkspace.inputTransactionTimeRaw.min);
+  selectWorkspaceDateTime(subWorkspace);
 }
 window.clickToSetNow = clickToSetNow;
-
-let openSelector = null;
-let keypadOpen = false;
 
 function showSelector(selName) {
   if (prevLastButton !== lastButton) { // when switching to a different button
@@ -12794,7 +13433,7 @@ function showSelector(selName) {
 
   // Case 1: same selector already open → do nothing
   if (openSelector === selName) {
-    return;
+    return document.getElementById(selName + '-selector');
   }
 
   // Case 2: another selector is open → close it
@@ -12805,7 +13444,7 @@ function showSelector(selName) {
     }
   }
 
-  history.pushState({ selector: true }, '', location.href);
+  history.pushState({ selector: true, pageHistoryId: transactionRenderedHistoryId }, '', location.href);
 
   // Open the new selector in cases 2 and 3
   openSelector = selName;
@@ -12822,7 +13461,7 @@ function showSelector(selName) {
       keypadOpen = true;
     } else {
       // Fixed height for all other selectors
-      sel.style.height = '30%';
+      sel.style.height = '30vh';
     }
   }
 
@@ -12861,6 +13500,10 @@ function onReturnButton() {
 window.onReturnButton = onReturnButton;
 
 window.addEventListener('popstate', (e) => {
+  if (removedPageHistoryIds.has(e.state?.pageHistoryId)) {
+    history.back();
+    return;
+  }
   if (openSelector) {
     closeSelector();
 
@@ -12993,13 +13636,7 @@ function tryUpdateAmount(expr, amountButton) {
 
   const calcLabel = amountButton.closest('.amount-row').querySelector('.calculation');
 
-  let subWorkspace = null;
-
-  if (latestPage.includes("create")) { // when creating an entry
-    subWorkspace = workspace.create;
-  } else {
-    subWorkspace = workspace.transactions[latestOptions.transactionId];
-  }
+  const subWorkspace = getRenderedTransactionWorkspace();
 
   const inputType = subWorkspace.inputType;
 
@@ -13299,13 +13936,7 @@ document.querySelectorAll(".selector-button[data-type='category']")
 
       const sel = showSelector('category')
 
-      let subWorkspace = null;
-
-      if (latestPage.includes("create")) { // when creating an entry
-        subWorkspace = workspace.create;
-      } else {
-        subWorkspace = workspace.transactions[latestOptions.transactionId];
-      }
+      const subWorkspace = getRenderedTransactionWorkspace();
 
       const inputType = subWorkspace.inputType;
 
@@ -13342,13 +13973,7 @@ document.querySelectorAll(".selector-button[data-type='account']").
         prepareRepoTabs('accounts', 'accounts', translations[currentLang].navAccounts);
       };
 
-      let subWorkspace = null;
-
-      if (latestPage.includes("create")) { // when creating an entry
-        subWorkspace = workspace.create;
-      } else {
-        subWorkspace = workspace.transactions[latestOptions.transactionId];
-      }
+      const subWorkspace = getRenderedTransactionWorkspace();
 
       const inputType = subWorkspace.inputType;
 
@@ -13499,12 +14124,191 @@ updateBtns.forEach(btn => {
   });
 });
 
+let refreshGrocerySearchData = null;
+
+function validateGroceryData(data) {
+  if (data !== null && (typeof data !== "object" || typeof data.createdAt !== "string" ||
+      typeof data.lastUpdatedAt !== "string" || !data.stores ||
+      typeof data.stores !== "object" || Array.isArray(data.stores))) {
+    throw new Error("Invalid grocery data");
+  }
+}
+
+async function syncGroceryWithCloud(repo, hasPendingChanges) {
+  const repoName = repo.name;
+  // keep track of sync progress
+  let completed = 1;
+  let total = 2;
+
+  const localJSON = await loadLocalJsonData("grocery.json", null);
+  if (hasPendingChanges && !localJSON) {
+    throw new Error("Pending grocery changes have no readable local data");
+  }
+  const cloudJSON =
+    token && !repo.skipSync
+      ? await githubReadJson(repoName, "GrocerySearch.json", token)
+      : null;
+
+  validateGroceryData(localJSON);
+  validateGroceryData(cloudJSON);
+
+  const hasLocal = !!localJSON;
+  const hasCloud = !!cloudJSON;
+
+  // The grocery page creates defaults when needed.
+  if (!hasLocal && !hasCloud) {
+    completed++;
+    updateSyncProgress(Math.round((completed / total) * 100));
+    return null;
+  }
+
+  // Case 2: cloud exists, local does not → copy cloud → local
+  if (hasCloud && !hasLocal) {
+    assertSyncChangesUnchanged();
+    await saveLocalJsonData("grocery.json", cloudJSON);
+    markCloudOverwrite("grocery", true);
+
+    completed++;
+    updateSyncProgress(Math.round((completed / total) * 100));
+    return cloudJSON;
+  }
+
+  // Case 3: local exists, cloud does not → copy local → cloud
+  if (!hasCloud && hasLocal) {
+    if (token && !repo.skipSync) await githubUploadFile(repoName, "GrocerySearch.json", localJSON, token);
+
+    completed++;
+    updateSyncProgress(Math.round((completed / total) * 100));
+    return localJSON;
+  }
+
+  // Case 4: both exist → ask user which to keep
+
+  const localObj = localJSON;
+  const cloudObj = cloudJSON;
+
+  // Compare timestamps
+  const sameCreated = localObj.createdAt === cloudObj.createdAt;
+  const sameUpdated = localObj.lastUpdatedAt === cloudObj.lastUpdatedAt;
+
+  // If both timestamps match → same version → skip popup
+  if (sameCreated && sameUpdated) {
+    completed++;
+    updateSyncProgress(Math.round((completed / total) * 100));
+    return cloudObj; // identical, choose local or cloud doesn't matter
+  }
+
+  // If the creation but cloud version newer → skip popup and use cloud
+  if ((cloudObj.createdAt > localObj.createdAt) || (sameCreated && (cloudObj.lastUpdatedAt >= localObj.lastUpdatedAt))) {
+    showStatusMessage(
+      currentLang === "en" ? "Cloud version is newer and will overwrite the local data" : "云端版本较新，将覆盖本地数据",
+      "success"
+    );
+    
+    assertSyncChangesUnchanged();
+    await saveLocalJsonData("grocery.json", cloudObj); // overwrite local data
+    markCloudOverwrite("grocery", true);
+    
+    showStatusMessage(
+      currentLang === "en" ? "Cloud sync successful" : "云端同步成功",
+      "success"
+    );
+
+    completed++;
+    updateSyncProgress(Math.round((completed / total) * 100));
+    return cloudObj;
+  }
+
+  const cloudCreatedStr = new Date(cloudObj.createdAt).toString();
+  const localCreatedStr = new Date(localObj.createdAt).toString();
+
+  const cloudUpdatedStr = new Date(cloudObj.lastUpdatedAt).toString();
+  const localUpdatedStr = new Date(localObj.lastUpdatedAt).toString();
+
+  const createdDiff = highlightDiff(cloudCreatedStr, localCreatedStr);
+  const updatedDiff = highlightDiff(cloudUpdatedStr, localUpdatedStr);
+
+  // Build bilingual popup text
+  const title =
+    currentLang === "en"
+      ? "Choose Grocery Data Source"
+      : "选择购物搜索数据来源";
+
+  const message =
+    (currentLang === "en"
+      ? "Cloud and Local data both exist."
+      : "云端和本地数据同时存在。") +
+    "<br><br>" +
+    `<b>${currentLang === "en" ? "Cloud repository:" : "云端仓库："}</b><br>${repoName}<br><br>` +
+    `<b>${currentLang === "en" ? "Cloud created at:" : "云端创建时间："}</b><br>${createdDiff.a}<br><br>` +
+    `<b>${currentLang === "en" ? "Cloud last updated:" : "云端最后更新时间："}</b><br>${updatedDiff.a}<br><br><br>` +
+    `<b>${currentLang === "en" ? "Local created at:" : "本地创建时间："}</b><br>${createdDiff.b}<br><br>` +
+    `<b>${currentLang === "en" ? "Local last updated:" : "本地最后更新时间："}</b><br>${updatedDiff.b}<br><br>` +
+
+    (currentLang === "en"
+      ? "Which version do you want to keep?"
+      : "请选择要保留的版本：");
+
+  const useCloud = await new Promise(resolve => {
+    showPopupWindow({
+      title,
+      message,
+      buttons: [
+        {
+          text: currentLang === "en" ? "Keep Cloud" : "保留云端数据",
+          onClick: () => resolve(true)
+        },
+        {
+          text: currentLang === "en" ? "Keep Local" : "保留本地数据",
+          onClick: () => resolve(false)
+        }
+      ],
+      onOutsideClick: (overlay) => {} // do nothing
+    });
+  });
+
+  if (useCloud) {
+    assertSyncChangesUnchanged();
+    await saveLocalJsonData("grocery.json", cloudObj);
+    markCloudOverwrite("grocery", true);
+    
+    showStatusMessage(
+      currentLang === "en" ? "Cloud sync successful" : "云端同步成功",
+      "success"
+    );
+
+    completed++;
+    updateSyncProgress(Math.round((completed / total) * 100));
+    return cloudObj;
+  } else {
+
+    if (token && !repo.skipSync) await githubUploadFile(repoName, "GrocerySearch.json", localObj, token);
+
+    showStatusMessage(
+      currentLang === "en" ? "Cloud sync successful" : "云端同步成功",
+      "success"
+    );
+    
+    completed++;
+    updateSyncProgress(Math.round((completed / total) * 100));
+    return localObj;
+  }
+}
+
 async function RenderGrocerySearch() {
   const repo = selectedRepos.activeLedgerRepo;
-  const repoName = repo.name;
-
-  const csvFilePath = 'GrocerySearchHistory.csv';
-  const jsonFilePath = 'GrocerySearchHistory.json';
+  const pendingGrocery = readPendingChanges().find(change => change.scope === "grocery");
+  if (pendingGrocery && pendingGrocery.repoId !== String(repo.id)) {
+    refreshGrocerySearchData = null;
+    document.getElementById("storeItemList").replaceChildren();
+    document.getElementById("searchResults").replaceChildren();
+    document.getElementById("itemBox").oninput = null;
+    document.getElementById("manage-btn-headerbar").style.display = "none";
+    showStatusMessage(currentLang === "zh"
+      ? "购物搜索有其他账本的待同步改动，请先同步后再切换账本使用。"
+      : "Grocery search has unsynced changes for another ledger. Sync them before using another ledger.", "error", 10000);
+    return;
+  }
 
   const Websites = { // initialize this list for the first time. After that, users can tweak the links themselves.
     "Flipp": { searchURL1: "https://flipp.com/search/", searchURL2: "", items: [] },
@@ -13529,215 +14333,43 @@ async function RenderGrocerySearch() {
     "Google": { searchURL1: "https://www.google.com/search?q=", searchURL2: "", items: [] }
   }
 
-  let groceryData = await initializeGrocerySearch();
+  let groceryData = await loadLocalJsonData("grocery.json", null);
+  validateGroceryData(groceryData);
+  if (!groceryData) {
+    if (pendingGrocery) throw new Error("Pending grocery changes have no readable local data");
+    const now = new Date().toISOString();
+    groceryData = { createdAt: now, lastUpdatedAt: now, stores: Websites };
+    await saveLocalJsonData("grocery.json", groceryData);
+    queueSyncChange({ grocery: true, repoId: repo.id }, "初始化购物搜索", "Initialized grocery search");
+  }
 
   let currentItem = null;
 
   renderStoreAndItems();
+  refreshGrocerySearchData = data => {
+    groceryData = data;
+    renderStoreAndItems();
+  };
 
-  document.getElementById("manage-btn-headerbar").addEventListener("click", () => {
+  document.getElementById("manage-btn-headerbar").onclick = () => {
     document.getElementById("manage-grocery-search-page").style.display = "block";
     showPage('manage-grocery-search', 'Manage Grocery Stores');
     renderManageGrocerySearchPage();
-  });
+  };
 
-  async function initializeGrocerySearch() {
-    // keep track of sync progress
-    let completed = 1;
-    let total = 2;
-
-    const localJSON = await loadLocalJsonData("grocery.json", null);
-    const cloudJSON =
-      token && !repo.skipSync
-        ? await githubReadJson(repoName, "GrocerySearch.json", token)
-        : null;
-
-    const hasLocal = !!localJSON;
-    const hasCloud = !!cloudJSON;
-
-    // Case 1: neither exists → create new
-    if (!hasLocal && !hasCloud) {
-      const now = new Date().toISOString();
-      const obj = {
-        createdAt: now,
-        lastUpdatedAt: now,
-        stores: Websites
-      };
-      await saveLocalJsonData("grocery.json", obj);
-      if (token && !repo.skipSync) await githubUploadFile(repoName, "GrocerySearch.json", obj, token);
-      
-      completed++;
-      updateSyncProgress(Math.round((completed / total) * 100));
-      return obj;
-    }
-
-    // Case 2: cloud exists, local does not → copy cloud → local
-    if (hasCloud && !hasLocal) {
-      await saveLocalJsonData("grocery.json", cloudJSON);
-
-      completed++;
-      updateSyncProgress(Math.round((completed / total) * 100));
-      return cloudJSON;
-    }
-
-    // Case 3: local exists, cloud does not → copy local → cloud
-    if (!hasCloud && hasLocal) {
-      if (token && !repo.skipSync) await githubUploadFile(repoName, "GrocerySearch.json", localJSON, token);
-
-      completed++;
-      updateSyncProgress(Math.round((completed / total) * 100));
-      return localJSON;
-    }
-
-    // Case 4: both exist → ask user which to keep
-
-    const localObj = localJSON;
-    const cloudObj = cloudJSON;
-
-    // Compare timestamps
-    const sameCreated = localObj.createdAt === cloudObj.createdAt;
-    const sameUpdated = localObj.lastUpdatedAt === cloudObj.lastUpdatedAt;
-
-    // If both timestamps match → same version → skip popup
-    if (sameCreated && sameUpdated) {
-      completed++;
-      updateSyncProgress(Math.round((completed / total) * 100));
-      return cloudObj; // identical, choose local or cloud doesn't matter
-    }
-
-    // If the creation but cloud version newer → skip popup and use cloud
-    if ((cloudObj.createdAt > localObj.createdAt) || (sameCreated && (cloudObj.lastUpdatedAt >= localObj.lastUpdatedAt))) {
-      showStatusMessage(
-        currentLang === "en" ? "Cloud version is newer and will overwrite the local data" : "云端版本较新，将覆盖本地数据",
-        "success"
-      );
-      
-      await saveLocalJsonData("grocery.json", cloudObj); // overwrite local data
-      
-      showStatusMessage(
-        currentLang === "en" ? "Cloud sync successful" : "云端同步成功",
-        "success"
-      );
-
-      completed++;
-      updateSyncProgress(Math.round((completed / total) * 100));
-      return cloudObj;
-    }
-
-    const localCreated = new Date(localObj.createdAt);
-    const cloudCreated = new Date(cloudObj.createdAt);
-
-    const localUpdated = new Date(localObj.lastUpdatedAt);
-    const cloudUpdated = new Date(cloudObj.lastUpdatedAt);
-
-    const cloudCreatedStr = new Date(cloudObj.createdAt).toString();
-    const localCreatedStr = new Date(localObj.createdAt).toString();
-
-    const cloudUpdatedStr = new Date(cloudObj.lastUpdatedAt).toString();
-    const localUpdatedStr = new Date(localObj.lastUpdatedAt).toString();
-
-    const createdDiff = highlightDiff(cloudCreatedStr, localCreatedStr);
-    const updatedDiff = highlightDiff(cloudUpdatedStr, localUpdatedStr);
-
-    // Build bilingual popup text
-    const title =
-      currentLang === "en"
-        ? "Choose Data Source"
-        : "选择数据来源";
-
-    const message =
-      (currentLang === "en"
-        ? "Cloud and Local data both exist."
-        : "云端和本地数据同时存在。") +
-      "<br><br>" +
-      `<b>${currentLang === "en" ? "Cloud repository:" : "云端仓库："}</b><br>${repoName}<br><br>` +
-      `<b>${currentLang === "en" ? "Cloud created at:" : "云端创建时间："}</b><br>${createdDiff.a}<br><br>` +
-      `<b>${currentLang === "en" ? "Cloud last updated:" : "云端最后更新时间："}</b><br>${updatedDiff.a}<br><br><br>` +
-      `<b>${currentLang === "en" ? "Local created at:" : "本地创建时间："}</b><br>${createdDiff.b}<br><br>` +
-      `<b>${currentLang === "en" ? "Local last updated:" : "本地最后更新时间："}</b><br>${updatedDiff.b}<br><br>` +
-
-      (currentLang === "en"
-        ? "Which version do you want to keep?"
-        : "请选择要保留的版本：");
-
-    const useCloud = await new Promise(resolve => {
-      showPopupWindow({
-        title,
-        message,
-        buttons: [
-          {
-            text: currentLang === "en" ? "Keep Cloud" : "保留云端数据",
-            onClick: () => resolve(true)
-          },
-          {
-            text: currentLang === "en" ? "Keep Local" : "保留本地数据",
-            onClick: () => resolve(false)
-          }
-        ],
-        onOutsideClick: (overlay) => {} // do nothing
-      });
-    });
-
-    if (useCloud) {
-      await saveLocalJsonData("grocery.json", cloudObj);
-      
-      showStatusMessage(
-        currentLang === "en" ? "Cloud sync successful" : "云端同步成功",
-        "success"
-      );
-
-      completed++;
-      updateSyncProgress(Math.round((completed / total) * 100));
-      return cloudObj;
-    } else {
-
-      if (token && !repo.skipSync) await githubUploadFile(repoName, "GrocerySearch.json", localObj, token);
-
-      showStatusMessage(
-        currentLang === "en" ? "Cloud sync successful" : "云端同步成功",
-        "success"
-      );
-      
-      completed++;
-      updateSyncProgress(Math.round((completed / total) * 100));
-      return localObj;
-    }
-  }
-
-  async function syncGroceryData() {
-    // keep track of sync progress
-    let completed = 0;
-    let total = 2;
-
+  async function saveGroceryChange(zh, en) {
     groceryData.lastUpdatedAt = new Date().toISOString();
-
-    await saveLocalJsonData("grocery.json", groceryData);
-
-    completed++;
-    updateSyncProgress(Math.round((completed / total) * 100));
-
-    if (token && !repo.skipSync) {
-      try {
-        await githubUploadFile(repoName, "GrocerySearch.json", groceryData, token);
-
-        hideOfflineBanner();
-        showStatusMessage(
-          currentLang === "en" ? "Cloud sync successful" : "云端同步成功",
-          "success"
-        );
-
-        completed++;
-        updateSyncProgress(Math.round((completed / total) * 100));
-
-      } catch (err) {
-        console.error("GitHub write failed:", err);
-
-        showOfflineBanner("GitHub write failed: " + err);
-        showStatusMessage(
-          currentLang === "en" ? "Cloud sync failed" : "云端同步失败",
-          "error"
-        );
+    try {
+      const pending = readPendingChanges().find(change => change.scope === "grocery");
+      if (pending && pending.repoId !== String(repo.id)) {
+        throw new Error("Grocery changes belong to another ledger");
       }
+      await saveLocalJsonData("grocery.json", groceryData);
+      queueSyncChange({ grocery: true, repoId: repo.id }, zh, en);
+    } catch (error) {
+      console.error("Failed to save grocery changes:", error);
+      showStatusMessage(currentLang === "zh" ? "保存购物搜索失败，请检查本地存储。" : "Failed to save grocery search. Check local storage.", "error", 8000);
+      throw error;
     }
   }
 
@@ -13797,7 +14429,7 @@ async function RenderGrocerySearch() {
             groceryData.stores[storeName].items.push(itemObj);
           }
 
-          await syncGroceryData();
+          await saveGroceryChange(`更新购物物品：${itemObj.item}`, `Updated grocery item: ${itemObj.item}`);
           renderStoreAndItems();
 
           window.open(
@@ -13845,7 +14477,7 @@ async function RenderGrocerySearch() {
             arr.push(itemObj);
 
             // 4. Sync + re-render
-            await syncGroceryData();
+            await saveGroceryChange(`调整购物物品顺序：${itemObj.item}`, `Reordered grocery item: ${itemObj.item}`);
             renderStoreAndItems();
             container.scrollTop = scrollY;
 
@@ -13909,7 +14541,7 @@ async function RenderGrocerySearch() {
           // Add to new store
           groceryData.stores[toStore].items.push(itemObj);
 
-          await syncGroceryData();
+          await saveGroceryChange(`移动购物物品：${itemObj.item}`, `Moved grocery item: ${itemObj.item}`);
           renderStoreAndItems();
         });
       }
@@ -13944,7 +14576,7 @@ async function RenderGrocerySearch() {
       groceryData.stores[storeName].items =
         groceryData.stores[storeName].items.filter(i => i !== itemObj);
 
-      await syncGroceryData();
+      await saveGroceryChange(`删除购物物品：${itemObj.item}`, `Deleted grocery item: ${itemObj.item}`);
       renderStoreAndItems();
     };
 
@@ -13956,7 +14588,7 @@ async function RenderGrocerySearch() {
     setTimeout(() => deleteBtn.remove(), 2500);
   }
 
-  document.getElementById('itemBox').addEventListener('input', () => {
+  document.getElementById('itemBox').oninput = () => {
     const query = document.getElementById('itemBox').value.trim();
     const resultsContainer = document.getElementById('searchResults');
     resultsContainer.innerHTML = '';
@@ -14019,7 +14651,7 @@ async function RenderGrocerySearch() {
         const items = groceryData.stores[storeName].items;
         groceryData.stores[storeName].items = items.filter(i => i !== itemObj).concat(itemObj);
 
-        await syncGroceryData();
+        await saveGroceryChange(`调整购物物品顺序：${itemObj.item}`, `Reordered grocery item: ${itemObj.item}`);
         renderStoreAndItems();
 
         // Open search URL
@@ -14029,7 +14661,7 @@ async function RenderGrocerySearch() {
 
       resultsContainer.appendChild(btn);
     });
-  });
+  };
 
   function renderManageGrocerySearchPage() {
     const container = document.getElementById("manage-store-list");
@@ -14154,7 +14786,7 @@ async function RenderGrocerySearch() {
 
     groceryData.stores = newStores;
 
-    await syncGroceryData();
+    await saveGroceryChange("更新购物商店", "Updated grocery stores");
     renderStoreAndItems();
 
     goBack();
@@ -14210,13 +14842,13 @@ async function RenderGrocerySearch() {
         },
         {
           text: currentLang === "en" ? "Delete" : "删除",
-          onClick: () => {
+          onClick: async () => {
             // Perform deletion
             for (const name of selectedStores) {
               delete groceryData.stores[name];
             }
 
-            syncGroceryData();
+            await saveGroceryChange(`删除购物商店：${selectedStores.join("、")}`, `Deleted grocery stores: ${selectedStores.join(", ")}`);
             renderStoreAndItems();
             renderManageGrocerySearchPage();
           }
@@ -14226,7 +14858,7 @@ async function RenderGrocerySearch() {
     });
   }
 
-  function resetPresetStores() {
+  async function resetPresetStores() {
     for (const name in Websites) {
       const preset = Websites[name];
 
@@ -14244,7 +14876,7 @@ async function RenderGrocerySearch() {
       }
     }
 
-    syncGroceryData();
+    await saveGroceryChange("重置预设购物商店", "Reset preset grocery stores");
     renderStoreAndItems();
     renderManageGrocerySearchPage();
   }
@@ -15175,15 +15807,7 @@ function OpenInterestRateCal() {
       personalSettings.updatedAt = Date.now();
       await saveLocalJsonData("ledger-personal-settings.json", personalSettings);
       if (refreshList) await loadSavedCalculations();
-      if (token && selectedRepos?.personalSettingsRepo) {
-        try {
-          await smartSync(selectedRepos, token, { push: true, syncPersonalSettings: true });
-        } catch (error) {
-          console.error("Failed to sync saved interest calculations:", error);
-          showStatusMessage("计算已保存在本地，但同步失败", "error");
-          return true;
-        }
-      }
+      queueSyncChange({ syncPersonalSettings: true }, "更新保存的利息计算", "Updated saved interest calculations");
       showStatusMessage(successMessage, "success");
       return true;
     } catch (error) {
@@ -15919,6 +16543,48 @@ function toggleAllRewards(btn, section) {
 }
 window.toggleAllRewards = toggleAllRewards;
 
+async function reorderRewardItems(repoId, type, sourceId, targetId, position, parentId = null) {
+  const zh = currentLang === "zh";
+  const accounts = settingsMap[repoId]?.accounts;
+  const list = parentId
+    ? accounts?.[type]?.find(item => item.id === parentId)?.["sub-accounts"]
+    : accounts?.[type];
+  if (!Array.isArray(list)) throw new Error(zh ? "无法读取排序数据。" : "Sort data is unavailable.");
+  const sources = list.filter(item => String(item.id) === sourceId);
+  const targets = list.filter(item => String(item.id) === targetId);
+  if (sources.length !== 1 || targets.length !== 1 || sources[0] === targets[0]) {
+    throw new Error(zh ? "项目已更改，请刷新后重试。" : "Items have changed. Refresh and try again.");
+  }
+  const original = [...list];
+  const previousUpdatedAt = settingsMap[repoId].updatedAt;
+  list.splice(list.indexOf(sources[0]), 1);
+  list.splice(list.indexOf(targets[0]) + (position === "after" ? 1 : 0), 0, sources[0]);
+  const expected = JSON.stringify(list.map(item => item.id));
+  settingsMap[repoId].updatedAt = Math.max(Date.now(), (settingsMap[repoId].updatedAt || 0) + 1);
+  try {
+    await saveLocalJsonData("ledger-settings.json", settingsMap);
+  } catch (error) {
+    list.splice(0, list.length, ...original);
+    settingsMap[repoId].updatedAt = previousUpdatedAt;
+    throw error;
+  }
+  queueSyncChange({ repoId }, `调整顺序：${sources[0].name}`, `Reordered: ${sources[0].name}`);
+  const synced = parentId
+    ? settingsMap[repoId]?.accounts[type]?.find(item => item.id === parentId)?.["sub-accounts"]
+    : settingsMap[repoId]?.accounts[type];
+  if (!synced || JSON.stringify(synced.map(item => item.id)) !== expected) {
+    throw new Error(zh ? "同步覆盖了排序，请检查同步状态。" : "Sync overwrote the order. Check sync status.");
+  }
+}
+
+function refreshRewardsHubCreditCards() {
+  const container = document.getElementById("rewards-hub-creditcards");
+  const expanded = [...container.querySelectorAll('[id^="cc-"][id$="-details"]')]
+    .filter(element => !element.classList.contains("hidden")).map(element => element.id);
+  renderRewardsHubCreditCards();
+  for (const id of expanded) document.getElementById(id)?.classList.remove("hidden");
+}
+
 function renderRewardsHubCreditCards() {
   const container = document.getElementById("rewards-hub-creditcards");
   container.innerHTML = "";
@@ -15985,7 +16651,7 @@ function renderRewardsHubCreditCards() {
       const mainId = `cc-${acc.id}-details`;
 
       container.innerHTML += `
-        <div class="reward-card-item"
+        <div class="reward-card-item" data-repo="${repoId}" data-account-id="${acc.id}"
              onclick="document.getElementById('${mainId}').classList.toggle('hidden')">
           <div class="reward-card-name">${acc.name}</div>
           ${dueWarning}
@@ -15999,18 +16665,51 @@ function renderRewardsHubCreditCards() {
 
       subs.forEach(sub => {
         detailsContainer.innerHTML += `
-          <div class="reward-card-item reward-card-sub">
+          <div class="reward-card-item reward-card-sub" data-repo="${repoId}" data-parent-id="${acc.id}" data-account-id="${sub.id}">
             <div class="reward-card-name">benefits: ${sub.name}</div>
           </div>
         `;
       });
     });
   }
+  container.querySelectorAll(".reward-card-item:not(.reward-card-sub)").forEach(card => {
+    attachCardSorting(card, {
+      list: container,
+      selector: ".reward-card-item:not(.reward-card-sub)",
+      getUnit: item => [item, item.nextElementSibling],
+      canStart: e => !e.target.closest(".due-warning"),
+      onDrop: async (target, position) => {
+        if (target.dataset.repo !== card.dataset.repo) {
+          throw new Error(currentLang === "zh" ? "只能在同一账本内排序。" : "Only items in the same ledger can be reordered.");
+        }
+        await reorderRewardItems(card.dataset.repo, "creditCards", card.dataset.accountId, target.dataset.accountId, position);
+        refreshRewardsHubCreditCards();
+      }
+    });
+  });
+  container.querySelectorAll(".reward-card-sub").forEach(card => {
+    attachCardSorting(card, {
+      list: card.parentElement,
+      selector: ".reward-card-sub",
+      onDrop: async (target, position) => {
+        await reorderRewardItems(card.dataset.repo, "creditCards", card.dataset.accountId, target.dataset.accountId, position, card.dataset.parentId);
+        refreshRewardsHubCreditCards();
+      }
+    });
+  });
 }
 
 async function renderRewardsHubLoyaltyPrograms() {
   const container = document.getElementById("rewards-hub-loyaltyprograms");
   container.innerHTML = "";
+  const personalSettings = await loadLocalJsonData("ledger-personal-settings.json", null);
+  const customSort = !personalSettings?.loyaltySortMode || personalSettings.loyaltySortMode === "custom";
+  const hint = document.getElementById("lp-sort-hint");
+  if (hint) {
+    hint.textContent = customSort
+      ? (currentLang === "zh" ? "鼠标拖动或长按排序，仅可在同一账本内排序。" : "Drag with a mouse or long-press to sort within the same ledger.")
+      : (currentLang === "zh" ? "切换至自定义排序后可拖动。" : "Switch to custom sorting to drag items.");
+  }
 
   for (const repoId in settingsMap) {
     const repo = settingsMap[repoId];
@@ -16100,6 +16799,30 @@ async function renderRewardsHubLoyaltyPrograms() {
       `;
     }
   }
+  if (customSort) {
+    container.querySelectorAll(".reward-account-item").forEach(card => {
+      attachCardSorting(card, {
+        list: container,
+        selector: ".reward-account-item",
+        canStart: e => !e.target.closest("button, input, textarea, select, .reward-edit-mode, .lp-barcode-wrapper"),
+        onDrop: async (target, position) => {
+          if (target.dataset.repo !== card.dataset.repo) {
+            throw new Error(currentLang === "zh" ? "只能在同一账本内排序。" : "Only items in the same ledger can be reordered.");
+          }
+          await reorderRewardItems(card.dataset.repo, "loyaltyPrograms", card.dataset.id, target.dataset.id, position);
+          const expanded = [...container.querySelectorAll(".reward-account-item")]
+            .filter(item => !item.querySelector(".lp-extra")?.classList.contains("hidden"))
+            .map(item => [item.dataset.repo, item.dataset.id]);
+          await renderRewardsHubLoyaltyPrograms();
+          container.querySelectorAll(".reward-account-item").forEach(item => {
+            if (expanded.some(([repo, id]) => item.dataset.repo === repo && item.dataset.id === id)) {
+              item.querySelector(".lp-extra")?.classList.remove("hidden");
+            }
+          });
+        }
+      });
+    });
+  }
 }
 
 function showSortOptions() {
@@ -16123,7 +16846,7 @@ async function setLoyaltySortMode(sortMode) {
   personalSettings.updatedAt = Date.now();
 
   await saveLocalJsonData("ledger-personal-settings.json", personalSettings);
-  smartSync(selectedRepos, token, { push: true, syncPersonalSettings: true });
+  queueSyncChange({ syncPersonalSettings: true }, "更改会员排序方式", "Changed loyalty sort mode");
 
   await renderRewardsHubLoyaltyPrograms();
 }
@@ -16267,7 +16990,7 @@ async function saveNewLoyaltyProgram() {
 
   settingsMap[repoId].updatedAt = Date.now();
   await saveLocalJsonData("ledger-settings.json", settingsMap);
-  smartSync(selectedRepos, token, { push: true, syncLedgerData: true, repoId: repoId });
+  queueSyncChange({ repoId }, `新增会员：${name}`, `Added loyalty program: ${name}`);
 
   // Re-render loyalty section
   await renderRewardsHubLoyaltyPrograms();
@@ -16433,7 +17156,7 @@ async function saveLoyaltyEdit(id, repoId) {
 
   settingsMap[repoId].updatedAt = Date.now();
   await saveLocalJsonData("ledger-settings.json", settingsMap);
-  smartSync(selectedRepos, token, { push: true, syncLedgerData: true, repoId: repoId });
+  queueSyncChange({ repoId }, `修改会员：${p.name}`, `Edited loyalty program: ${p.name}`);
 
   await renderRewardsHubLoyaltyPrograms();
 }
@@ -16447,7 +17170,7 @@ async function deleteLoyaltyProgram(id, repoId) {
 
   settingsMap[repoId].updatedAt = Date.now();
   await saveLocalJsonData("ledger-settings.json", settingsMap);
-  smartSync(selectedRepos, token, { push: true, syncLedgerData: true, repoId: repoId });
+  queueSyncChange({ repoId }, `删除会员：${programs.find(item => item.id === id)?.name || id}`, `Deleted loyalty program: ${programs.find(item => item.id === id)?.name || id}`);
 
   await renderRewardsHubLoyaltyPrograms();
 }

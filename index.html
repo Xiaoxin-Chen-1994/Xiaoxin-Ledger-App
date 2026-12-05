@@ -16,7 +16,7 @@
 
 <body>
   <div id="offline-banner">
-    You are in offline mode. Data will be uploaded when internet becomes available.
+    You are offline. Changes remain on this device until synchronization.
   </div>
 
   <div class="header-bar">
@@ -35,7 +35,6 @@
       <button id="manage-btn-headerbar" class="header-right-button header-icon-button" aria-label="管理账户" title="管理账户" style="display:none;"></button>
       <button id="accounts-settings-btn" class="header-right-button header-icon-button" aria-label="账户设置" title="账户设置" aria-haspopup="true" aria-expanded="false" aria-controls="accounts-settings-menu" style="display:none;"></button>
       <div id="accounts-settings-menu" class="accounts-settings-menu" hidden>
-        <button type="button" id="accounts-sort-action"></button>
         <button type="button" id="accounts-add-action"></button>
       </div>
       <button id="delete-btn-headerbar" class="header-right-button" style="display:none;">删除</button>
@@ -51,6 +50,7 @@
 
   <div class="pages-wrapper" id="pages-wrapper">
     <div id="pinned-bubbles-container"></div>
+    <button id="pending-sync-bubble" class="pinned-bubble pending-sync-bubble" type="button" hidden></button>
 
     <!-- Home Page -->
     <div class="base-page" id="home-page">
@@ -73,6 +73,14 @@
         <div class="home-section-title home-overview-title" id="home-overview-title"></div>
         <div id=home-kanban-list class="kanban"></div>
       </div>
+      <nav id="home-nav" class="bottom-nav" style="display:none;">
+        <button id="nav-home" class="active" aria-current="page" onclick="showPage('home', 'homeTitle')">首页</button>
+        <button id="nav-accounts"
+          onclick="prepareRepoTabs('accounts', 'accounts', translations[currentLang].navAccounts)">账户</button>
+        <button id="nav-transaction" onclick="showPage('create', 'navTransaction')">记一笔</button>
+        <button id="nav-utilities" onclick="showPage('utilities', 'navUtilities')">工具</button>
+        <button id="nav-settings" onclick="showPage('settings', 'settings')">设置</button>
+      </nav>
     </div>
 
     <div class="page" id="filtered-entries-page">
@@ -433,7 +441,10 @@
         </div>
 
       </div>
-    </div>
+      <nav id="transaction-nav" class="transaction-nav" style="display:none;">
+        <button id="save-btn-nav" type="button" onclick="saveEntry()">保存</button>
+        <button id="second-btn-nav" type="button">删除/重置</button>
+      </nav>
 
     <!-- Selector panels -->
     <div id="amount-selector" class="selector">
@@ -470,69 +481,73 @@
     <div id="household-selector" class="selector">
       <button type="button" class="selector-close" onclick="closeSelector()">收起 ▼</button>
 
-      <div class="dt-col household-col"></div>
+      <div class="selector-column"><div class="dt-col household-col"></div></div>
     </div>
 
     <div id="category-selector" class="selector">
       <button id="selector-manage-category-btn" type="button" class="datetime-now">管理</button>
       <button type="button" class="selector-close" onclick="closeSelector()">收起 ▼</button>
 
-      <div class="dt-col primary-col">
+      <div class="selector-column"><div class="dt-col primary-col">
         <span class="icon"></span>
         <img class="icon" src="" alt="" />
         <span class="label"></span>
-      </div>
+      </div></div>
       <span class="cat-separator">&gt;</span>
-      <div class="dt-col secondary-col">
+      <div class="selector-column"><div class="dt-col secondary-col">
         <span class="icon"></span>
         <img class="icon" src="" alt="" />
         <span class="label"></span>
-      </div>
+      </div></div>
     </div>
 
     <div id="account-selector" class="selector">
       <button id="selector-manage-account-btn" type="button" class="datetime-now">管理</button>
       <button type="button" class="selector-close" onclick="closeSelector()">收起 ▼</button>
 
-      <div class="dt-col primary-col">
+      <div class="selector-column"><div class="dt-col primary-col">
         <span class="icon"></span>
         <img class="icon" src="" alt="" />
         <span class="label"></span>
-      </div>
+      </div></div>
       <span class="cat-separator">&gt;</span>
-      <div class="dt-col secondary-col">
+      <div class="selector-column"><div class="dt-col secondary-col">
         <span class="icon"></span>
         <img class="icon" src="" alt="" />
         <span class="label"></span>
-      </div>
+      </div></div>
     </div>
 
     <div id="datetime-selector" class="selector">
-      <button id="now-btn" type="button" class="datetime-now" onclick=clickToSetNow()>现在</button>
+      <div class="datetime-shortcuts">
+        <button id="today-btn" type="button" class="datetime-now" onclick="clickToSetToday()">今天</button>
+        <button id="now-btn" type="button" class="datetime-now" onclick="clickToSetNow()">现在</button>
+      </div>
       <button type="button" class="selector-close" onclick="closeSelector()">收起 ▼</button>
 
-      <div class="dt-col year-col"></div>
-      <div class="dt-col month-col"></div>
-      <div class="dt-col day-col">
+      <div class="selector-column"><div class="dt-col year-col"></div></div>
+      <div class="selector-column"><div class="dt-col month-col"></div></div>
+      <div class="selector-column"><div class="dt-col day-col">
         <div class="value"></div>
         <div class="notes"></div>
-      </div>
-      <div class="dt-col hour-col"></div>
-      <div class="dt-col minute-col"></div>
+      </div></div>
+      <div class="selector-column"><div class="dt-col hour-col"></div></div>
+      <div class="selector-column"><div class="dt-col minute-col"></div></div>
     </div>
 
     <div id="subject-selector" class="selector">
       <button id="selector-manage-subject-btn" type="button" class="datetime-now">管理</button>
       <button type="button" class="selector-close" onclick="closeSelector()">收起 ▼</button>
 
-      <div class="dt-col subject-col"></div>
+      <div class="selector-column"><div class="dt-col subject-col"></div></div>
     </div>
 
     <div id="collection-selector" class="selector">
       <button id="selector-manage-collection-btn" type="button" class="datetime-now">管理</button>
       <button type="button" class="selector-close" onclick="closeSelector()">收起 ▼</button>
 
-      <div class="dt-col collection-col"></div>
+      <div class="selector-column"><div class="dt-col collection-col"></div></div>
+    </div>
     </div>
 
     <!-- Utilities Page -->
@@ -911,21 +926,6 @@
       </div>
     </div>
   </div> <!-- Put all pages above this line -->
-
-  <!-- Bottom Navigation Bar -->
-  <nav id="home-nav" class="bottom-nav" style="display:none;">
-    <button id="nav-home" class="active" aria-current="page" onclick="showPage('home', 'homeTitle')">首页</button>
-    <button id="nav-accounts"
-      onclick="prepareRepoTabs('accounts', 'accounts', translations[currentLang].navAccounts)">账户</button>
-    <button id="nav-transaction" onclick="showPage('create', 'navTransaction')">记一笔</button>
-    <button id="nav-utilities" onclick="showPage('utilities', 'navUtilities')">工具</button>
-    <button id="nav-settings" onclick="showPage('settings', 'settings')">设置</button>
-  </nav>
-
-  <nav id="transaction-nav" class="transaction-nav" style="display:none;">
-    <button id="save-btn-nav" type="button" onclick="saveEntry()">保存</button>
-    <button id="second-btn-nav" type="button">删除/重置</button>
-  </nav>
 
   <div id="statusMessage"></div>
 
