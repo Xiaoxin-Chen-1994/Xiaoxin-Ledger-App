@@ -2116,11 +2116,17 @@ hr {
   outline: none;
 }
 
-.merge-target select option,
-.settings-section select option {
-  color: initial;
-  background: var(--bg);
-  /* prevents hover background bleeding into options */
+select {
+  color-scheme: light dark;
+}
+
+select option {
+  color: var(--text);
+  background: var(--card);
+}
+
+select option:disabled {
+  color: var(--muted);
 }
 
 /* checkbox size */

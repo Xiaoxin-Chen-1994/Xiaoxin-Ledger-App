@@ -2111,7 +2111,7 @@ function getAllCreditCardAccounts() {
     const ccList = repoSettings.accounts.creditCards;
     if (Array.isArray(ccList)) {
       for (const acc of ccList) {
-        result.push(acc);
+        result.push({ account: acc, repoId });
       }
     }
   }
@@ -2144,20 +2144,19 @@ async function showDueNotification(accounts) {
 }
 
 function getDueSummary(accounts) {
-  const today = new Date();
   const dueSoon = [];
   const overdue = [];
 
-  for (const acc of accounts) {
-    if (acc.type !== "creditCards") continue;
+  for (const { account: acc, repoId } of accounts) {
     if (!acc.statementDate || !acc.dueDate) continue;
 
-    const { dueDate } = getCycleDates(acc.statementDate, acc.dueDate);
-    const paid = isCyclePaid(repoId, type, acc.id, dueDate);
+    const today = getTodayInTimeZone(acc.timeZoneOffset);
+    const { cycleStart, dueDate } = getCycleDates(acc.statementDate, acc.dueDate, acc.timeZoneOffset, today);
+    const paid = isCyclePaid(repoId, "creditCards", acc.id, cycleStart);
 
     if (paid) continue;
 
-    const days = Math.ceil((dueDate - today) / 86400000);
+    const days = (dueDate - today) / 86400000;
 
     if (days < 0) {
       overdue.push({ acc, daysPast: -days });
@@ -5797,13 +5796,14 @@ function buildAlertItems() {
         const { statementDate, dueDate, id } = acc;
         if (!statementDate || !dueDate) continue;
 
+        const today = getTodayInTimeZone(acc.timeZoneOffset);
         const { cycleStart, dueDate: actualDue } =
-          getCycleDates(statementDate, dueDate);
+          getCycleDates(statementDate, dueDate, acc.timeZoneOffset, today);
 
         const paid = isCyclePaid(repoId, type, id, cycleStart);
         if (paid) continue;
 
-        const diffDays = Math.ceil((actualDue - Date.now()) / 86400000);
+        const diffDays = (actualDue - today) / 86400000;
 
         if (diffDays < 0) overdueCount++;
         else if (diffDays <= 7) due7Count++;
@@ -5816,10 +5816,10 @@ function buildAlertItems() {
     for (const lp of lps) {
       if (!lp.expiry) continue;
 
-      const exp = new Date(lp.expiry);
-      if (isNaN(exp)) continue;
+      const exp = parseCalendarDate(lp.expiry);
+      if (!exp) continue;
 
-      const diffDays = Math.ceil((exp - Date.now()) / 86400000);
+      const diffDays = (exp - getTodayInTimeZone(lp.timeZoneOffset)) / 86400000;
 
       if (diffDays < 0) lpExpired++;
       else if (diffDays <= lpDaysToWarn / 2) lpDue1++;
@@ -6552,17 +6552,17 @@ function createAccountRow(repoId, type, accountId) {
   let dueWarning = "";
 
   if (type === "creditCards") {
-    const today = new Date();
+    const today = getTodayInTimeZone(acc.timeZoneOffset);
 
     const statementDay = acc.statementDate;
     const dueDay = acc.dueDate;
 
     if (statementDay && dueDay) {
-      const { cycleStart, cycleEnd, dueDate } = getCycleDates(statementDay, dueDay);
+      const { cycleStart, dueDate } = getCycleDates(statementDay, dueDay, acc.timeZoneOffset, today);
       const paid = isCyclePaid(repoId, type, accountId, cycleStart);
 
       if (!paid) {
-        const diffDays = Math.ceil((dueDate - today) / 86400000);
+        const diffDays = (dueDate - today) / 86400000;
 
         let redness = 0;
 
@@ -6744,35 +6744,84 @@ function createAccountTabButton(key, label, active, onClick, draggable = false) 
   return btn;
 }
 
-function getCycleDates(statementDay, dueDay) {
-  const today = new Date();
-  const y = today.getFullYear();
-  const m = today.getMonth();
+// The returned Date uses UTC getters for the selected zone's wall-clock time.
+function getTimeInTimeZone(offset, now = new Date()) {
+  if (offset == null || offset === "") {
+    return new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate(),
+      now.getHours(), now.getMinutes(), now.getSeconds(), now.getMilliseconds()));
+  }
+  const minutes = Number(offset);
+  if (!Number.isInteger(minutes) || minutes < -720 || minutes > 840 || minutes % 15 !== 0) {
+    throw new RangeError(`Invalid UTC offset: ${offset}`);
+  }
+  return new Date(now.getTime() + minutes * 60000);
+}
+window.getTimeInTimeZone = getTimeInTimeZone;
 
-  const thisStatement = new Date(y, m, statementDay);
+function getTodayInTimeZone(offset, now = new Date()) {
+  const time = getTimeInTimeZone(offset, now);
+  return new Date(Date.UTC(time.getUTCFullYear(), time.getUTCMonth(), time.getUTCDate()));
+}
+
+function parseCalendarDate(value) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day
+    ? date : null;
+}
+
+function timeZoneOptions(selected = "") {
+  const local = currentLang === "en" ? "local time" : "本地时间";
+  let options = `<option value="">${local}</option>`;
+  const formatOffset = minutes => {
+    const sign = minutes < 0 ? "-" : "+";
+    const absolute = Math.abs(minutes);
+    return `UTC${sign}${String(Math.floor(absolute / 60)).padStart(2, "0")}:${String(absolute % 60).padStart(2, "0")}`;
+  };
+  const savedOffset = Number(selected);
+  if (selected != null && selected !== "" && Number.isInteger(savedOffset) &&
+      savedOffset >= -720 && savedOffset <= 840 && savedOffset % 15 === 0 && savedOffset % 60 !== 0) {
+    const saved = currentLang === "en" ? "previously saved" : "之前保存";
+    options += `<option value="${savedOffset}" selected disabled>${formatOffset(savedOffset)} (${saved})</option>`;
+  }
+  for (let minutes = -720; minutes <= 840; minutes += 60) {
+    options += `<option value="${minutes}"${String(selected) === String(minutes) ? " selected" : ""}>${formatOffset(minutes)}</option>`;
+  }
+  return options;
+}
+
+function getCycleDates(statementDay, dueDay, offset, today = getTodayInTimeZone(offset)) {
+  const y = today.getUTCFullYear();
+  const m = today.getUTCMonth();
+
+  const thisStatement = new Date(Date.UTC(y, m, statementDay));
 
   // If today is before this month's statement day,
   // we are still in the previous cycle.
   const baseMonth = today >= thisStatement ? m : m - 1;
 
-  const cycleStart = new Date(y, baseMonth, statementDay);
-  const cycleEnd = new Date(y, baseMonth + 1, statementDay);
+  const cycleStart = new Date(Date.UTC(y, baseMonth, statementDay));
+  const cycleEnd = new Date(Date.UTC(y, baseMonth + 1, statementDay));
 
   // Due date must fall between cycleStart and cycleEnd
   let dueDate;
   if (dueDay >= statementDay) {
     // later in the same cycle month
-    dueDate = new Date(y, baseMonth, dueDay);
+    dueDate = new Date(Date.UTC(y, baseMonth, dueDay));
   } else {
     // early in the next month of the same cycle
-    dueDate = new Date(y, baseMonth + 1, dueDay);
+    dueDate = new Date(Date.UTC(y, baseMonth + 1, dueDay));
   }
 
   return { cycleStart, cycleEnd, dueDate };
 }
 
 function getPaidKey(cycleStart) {
-  return `${cycleStart.toISOString().slice(0, 10)}`;
+  return `date:${cycleStart.toISOString().slice(0, 10)}`;
 }
 
 function isCyclePaid(repoId, accountType, accountId, cycleStart) {
@@ -6780,7 +6829,11 @@ function isCyclePaid(repoId, accountType, accountId, cycleStart) {
     .find(a => a.id === accountId);
 
   const key = getPaidKey(cycleStart);
-  return account.paidStatus?.[key] === true;
+  if (account.paidStatus?.[key] !== undefined) return account.paidStatus[key] === true;
+  // Older versions stored local midnight as an ISO date.
+  const legacyDate = new Date(cycleStart.getUTCFullYear(), cycleStart.getUTCMonth(), cycleStart.getUTCDate());
+  const legacyKey = legacyDate.toISOString().slice(0, 10);
+  return account.paidStatus?.[legacyKey] === true;
 }
 
 function setCyclePaid(repoId, accountType, accountId, cycleStart, paid) {
@@ -6796,7 +6849,7 @@ function setCyclePaid(repoId, accountType, accountId, cycleStart, paid) {
 
   if (keys.length > 12) {
     // Sort keys by date (oldest first)
-    keys.sort((a, b) => new Date(a) - new Date(b));
+    keys.sort((a, b) => a.replace(/^date:/, "").localeCompare(b.replace(/^date:/, "")));
 
     // Remove oldest entries until only 12 remain
     const excess = keys.length - 12;
@@ -6996,7 +7049,7 @@ function renderAccountDetailContent(repoId, accountType, accountId, tabKey = "al
     const icon = document.createElement("span");
     icon.innerHTML = account.icon ?? "";
     applyIconAccent(wrapper, icon);
-    const today = new Date();
+    const today = getTodayInTimeZone(account.timeZoneOffset);
 
     const statementDay = account.statementDate;
     const dueDay = account.dueDate;
@@ -7019,10 +7072,10 @@ function renderAccountDetailContent(repoId, accountType, accountId, tabKey = "al
 
     if (canCalculate) {
       // --- REAL CALCULATIONS ---
-      ({ cycleStart, cycleEnd, dueDate } = getCycleDates(statementDay, dueDay));
+      ({ cycleStart, cycleEnd, dueDate } = getCycleDates(statementDay, dueDay, account.timeZoneOffset, today));
 
-      const currentMonthIndex = cycleStart.getMonth();
-      const nextMonthIndex = cycleEnd.getMonth();
+      const currentMonthIndex = cycleStart.getUTCMonth();
+      const nextMonthIndex = cycleEnd.getUTCMonth();
 
       if (currentLang === "en") {
         currentMonth = monthNames.en[currentMonthIndex];
@@ -7039,24 +7092,24 @@ function renderAccountDetailContent(repoId, accountType, accountId, tabKey = "al
       const passed = (today - cycleStart) / 86400000;
       statementProgress = Math.max(0, Math.min(passed / total, 1));
 
-      const daysToCycleEnd = Math.ceil((cycleEnd - today) / 86400000);
+      const daysToCycleEnd = (cycleEnd - today) / 86400000;
       statementText = t.statementDistance(nextMonth, daysToCycleEnd);
 
       // --- DUE PROGRESS ---
       if (!paid) {
-        if (today < dueDate) {
+        if (today <= dueDate) {
           const total = (dueDate - cycleStart) / 86400000;
           const passed = (today - cycleStart) / 86400000;
-          dueProgress = Math.max(0, Math.min(passed / total, 1));
+          dueProgress = total > 0 ? Math.max(0, Math.min(passed / total, 1)) : 1;
 
-          const daysToDue = Math.ceil((dueDate - today) / 86400000);
+          const daysToDue = (dueDate - today) / 86400000;
           dueText = t.dueDistance(currentMonth, daysToDue);
 
           redness = Math.max(0, Math.min((15 - daysToDue) / 15, 1));
         } else {
           isOverdue = today > dueDate;
 
-          const daysPastDue = Math.ceil((today - dueDate) / 86400000);
+          const daysPastDue = (today - dueDate) / 86400000;
           dueProgress = 1;
           dueText = t.overdue(currentMonth, daysPastDue);
           redness = 1;
@@ -7141,6 +7194,12 @@ function renderAccountDetailContent(repoId, accountType, accountId, tabKey = "al
     if (canCalculate) {
       const checkbox = document.getElementById("cc-paid-checkbox");
       checkbox.onchange = async () => {
+        const currentCycle = getCycleDates(account.statementDate, account.dueDate, account.timeZoneOffset).cycleStart;
+        if (getPaidKey(currentCycle) !== getPaidKey(cycleStart)) {
+          renderAccountDetailContent(repoId, accountType, accountId, tabKey);
+          showStatusMessage(currentLang === "zh" ? "账期已更换，请确认当前账期后重新操作。" : "The billing cycle has changed. Please check the current cycle and try again.", "error");
+          return;
+        }
         setCyclePaid(repoId, accountType, accountId, cycleStart, checkbox.checked);
 
         settingsMap[repoId].updatedAt = Date.now();
@@ -7626,6 +7685,13 @@ function renderAccountEditPage(repoId, accountType, accountId) {
     row3.appendChild(due);
     mainPanel.appendChild(row3);
 
+    const timeZoneRow = document.createElement("div");
+    const timeZoneSelect = document.createElement("select");
+    timeZoneSelect.name = "timeZoneOffset";
+    timeZoneSelect.innerHTML = timeZoneOptions(account.timeZoneOffset);
+    timeZoneRow.appendChild(timeZoneSelect);
+    mainPanel.appendChild(timeZoneRow);
+
     // ROW 4 — CREDIT LIMIT
     const row4 = document.createElement("div");
     row4.classList.add("account-inline-row");
@@ -7868,6 +7934,7 @@ function renderAccountEditPage(repoId, accountType, accountId) {
       );
       special.append(
         dates,
+        makeField(panel.querySelector('select[name="timeZoneOffset"]'), zh ? "时区" : "Time zone"),
         makeField(panel.querySelector('input[name="creditLimit"]'), zh ? "信用额度" : "Credit Limit"),
         createCreditAlertField(panel.querySelector('input[name="creditAlertThreshold"]'))
       );
@@ -8170,11 +8237,19 @@ async function saveAccountEdits(repoId, accountType, accountId) {
   if (accountType === "creditCards") {
     const sd = container.querySelector('select[name="statementDate"]').value.trim();
     const dd = container.querySelector('select[name="dueDate"]').value.trim();
+    const newOffset = container.querySelector('select[name="timeZoneOffset"]').value;
     const cl = container.querySelector('input[name="creditLimit"]').value.trim();
     const cleaned = cl.replace(/,/g, "");
 
+    if (account.statementDate && account.dueDate && String(account.timeZoneOffset ?? "") !== newOffset) {
+      const oldCycle = getCycleDates(account.statementDate, account.dueDate, account.timeZoneOffset).cycleStart;
+      if (isCyclePaid(repoId, accountType, accountId, oldCycle)) {
+        setCyclePaid(repoId, accountType, accountId, oldCycle, true);
+      }
+    }
     account.statementDate = sd ? parseInt(sd) : null;
     account.dueDate = dd ? parseInt(dd) : null;
+    account.timeZoneOffset = newOffset;
     account.creditLimit = cleaned ? parseFloat(cleaned) : null;
     account.creditAlertThreshold = creditAlertThreshold;
 
@@ -8332,6 +8407,10 @@ function renderAccountAddFields(type, isSub) {
             </select>
           </label>
         </div>
+        <label class="account-add-field" for="acc-timezone">
+          <span class="field-label">${currentLang === "en" ? "Time zone" : "时区"}</span>
+          <select id="acc-timezone" class="field-input">${timeZoneOptions()}</select>
+        </label>
         <label class="account-add-field" for="acc-limit">
           <span class="field-label">${currentLang === "en" ? "Credit Limit" : "信用额度"}</span>
           <input id="acc-limit" type="text" inputmode="decimal" class="field-input" autocomplete="off">
@@ -8431,6 +8510,7 @@ async function saveAccountAdd({ activeRepoId, mode, accountType, accountId }) {
       }
       base.creditLimit = limit;
       base.creditAlertThreshold = threshold;
+      base.timeZoneOffset = document.getElementById("acc-timezone").value;
     }
   }
 
@@ -15508,7 +15588,7 @@ function renderRewardsHubCreditCards() {
     list.forEach(acc => {
       const subs = acc["sub-accounts"] || [];
 
-      const today = new Date();
+      const today = getTodayInTimeZone(acc.timeZoneOffset);
       const statementDay = acc.statementDate;
       const dueDay = acc.dueDate;
 
@@ -15516,12 +15596,12 @@ function renderRewardsHubCreditCards() {
 
       if (statementDay && dueDay) {
         const { cycleStart, cycleEnd, dueDate } =
-          getCycleDates(statementDay, dueDay);
+          getCycleDates(statementDay, dueDay, acc.timeZoneOffset, today);
 
         const paid = isCyclePaid(repoId, "creditCards", acc.id, cycleStart);
 
         if (!paid) {
-          const diffDays = Math.ceil((dueDate - today) / 86400000);
+          const diffDays = (dueDate - today) / 86400000;
           let redness = 0;
 
           if (diffDays < 0) {
@@ -15602,11 +15682,11 @@ async function renderRewardsHubLoyaltyPrograms() {
       const daysToWarn = 90;
 
       if (p.expiry) {
-        const today = new Date();
-        const exp = new Date(p.expiry);
-        const diffDays = Math.ceil((exp - today) / 86400000);
+        const today = getTodayInTimeZone(p.timeZoneOffset);
+        const exp = parseCalendarDate(p.expiry);
+        const diffDays = exp ? (exp - today) / 86400000 : null;
 
-        if (diffDays < 0) {
+        if (diffDays !== null && diffDays < 0) {
           // 已过期
           const daysOver = Math.abs(diffDays);
           warningText = `
@@ -15615,7 +15695,7 @@ async function renderRewardsHubLoyaltyPrograms() {
               已过期 ${daysOver} 天
             </span>
           `;
-        } else if (diffDays <= daysToWarn) {
+        } else if (diffDays !== null && diffDays <= daysToWarn) {
           // 3 个月内 → 使用 redness 渐变
           const redness = Math.max(0, Math.min((daysToWarn - diffDays) / daysToWarn, 1));
           const bg = `color-mix(in srgb, var(--red) ${redness * 100}%, var(--bg))`;
@@ -15783,6 +15863,10 @@ function toggleAddLoyaltyForm() {
             <input class="loyalty-date-picker" type="date" aria-label="选择日期" tabindex="-1" onchange="syncLoyaltyDate(this)">
           </div>
         </div>
+        <div class="loyalty-field">
+          <label class="loyalty-field-label" for="loyalty-timezone">${currentLang === "en" ? "Time zone" : "时区"}</label>
+          <select id="loyalty-timezone" class="loyalty-input">${timeZoneOptions()}</select>
+        </div>
         <div class="loyalty-field loyalty-field-top">
           <span class="loyalty-field-label">备注</span>
           <textarea id="loyalty-details" class="loyalty-textarea" aria-label="备注" oninput="resizeLoyaltyTextarea(this)"></textarea>
@@ -15805,6 +15889,7 @@ async function saveNewLoyaltyProgram() {
   const name = document.getElementById("loyalty-name").value.trim();
   const number = document.getElementById("loyalty-number").value.trim();
   const expiry = document.getElementById("loyalty-expiry").value.trim();
+  const timeZoneOffset = document.getElementById("loyalty-timezone").value;
   const details = document.getElementById("loyalty-details").value.trim();
   const repoId = selectedRepos.ledgerRepos.length === 1
     ? selectedRepos.ledgerRepos[0].id
@@ -15812,6 +15897,11 @@ async function saveNewLoyaltyProgram() {
 
   if (!name) {
     showStatusMessage("名称是必填项", "error");
+    return;
+  }
+
+  if (expiry && !parseCalendarDate(expiry)) {
+    showStatusMessage(currentLang === "en" ? "Enter a valid date (YYYY-MM-DD)" : "请输入有效日期（YYYY-MM-DD）", "error");
     return;
   }
 
@@ -15829,6 +15919,7 @@ async function saveNewLoyaltyProgram() {
     name,
     number,
     expiry,
+    timeZoneOffset,
     details
   });
 
@@ -15948,6 +16039,10 @@ function enterLoyaltyEditMode(id, repoId) {
           <input class="loyalty-date-picker" value="${p.expiry || ""}" type="date" aria-label="选择日期" tabindex="-1" onchange="syncLoyaltyDate(this)">
         </div>
       </div>
+      <div class="loyalty-field">
+        <span class="loyalty-field-label">${currentLang === "en" ? "Time zone" : "时区"}</span>
+        <select class="loyalty-input" data-field="timeZoneOffset" aria-label="${currentLang === "en" ? "Time zone" : "时区"}">${timeZoneOptions(p.timeZoneOffset)}</select>
+      </div>
       <div class="loyalty-field loyalty-field-top">
         <span class="loyalty-field-label">备注</span>
         <textarea class="loyalty-textarea" aria-label="备注" data-field="details" oninput="resizeLoyaltyTextarea(this)">${p.details || ""}</textarea>
@@ -15985,6 +16080,11 @@ async function saveLoyaltyEdit(id, repoId) {
   fields.forEach(f => {
     updated[f.dataset.field] = f.value.trim();
   });
+
+  if (updated.expiry && !parseCalendarDate(updated.expiry)) {
+    showStatusMessage(currentLang === "en" ? "Enter a valid date (YYYY-MM-DD)" : "请输入有效日期（YYYY-MM-DD）", "error");
+    return;
+  }
 
   const p = programs.find(x => x.id === id);
   Object.assign(p, updated);
