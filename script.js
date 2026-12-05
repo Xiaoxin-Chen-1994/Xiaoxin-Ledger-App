@@ -994,7 +994,58 @@ const syncGuardKey = "ledger-sync-interrupted-v1";
 let pendingSyncBusy = false;
 let activeSyncChangeIds = null;
 let activeSyncCloudWins = null;
-let activeSyncCloudApplied = null;
+let activeSyncActions = null;
+
+function nextSyncTimestamp(previous = 0) {
+  if (!Number.isFinite(previous)) throw new Error("Invalid sync timestamp");
+  return Math.max(Date.now(), previous + 1);
+}
+
+function getSyncDifferences(local, cloud) {
+  const differences = [];
+  function visit(a, b, path) {
+    if (differences.length > 50 || Object.is(a, b)) return;
+    if (a && b && typeof a === "object" && typeof b === "object" && Array.isArray(a) === Array.isArray(b)) {
+      const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
+      for (const key of keys) {
+        visit(a[key], b[key], `${path}[${JSON.stringify(key)}]`);
+        if (differences.length > 50) break;
+      }
+    } else {
+      differences.push({ path, local: a, cloud: b });
+    }
+  }
+  visit(local, cloud, "$");
+  return differences;
+}
+
+function chooseSyncConflict(repoName, differences) {
+  const zh = currentLang === "zh";
+  return new Promise(resolve => {
+    const overlay = showPopupWindow({
+      title: zh ? "同一版本的数据不同" : "Different data with the same version",
+      message: "",
+      buttons: [
+        { text: zh ? "保留云端数据" : "Keep Cloud", onClick: () => resolve(true) },
+        { text: zh ? "保留本地数据" : "Keep Local", onClick: () => resolve(false) }
+      ],
+      onOutsideClick: () => {}
+    });
+    const popup = overlay.querySelector(".glass-popup-window");
+    popup.classList.add("sync-conflict-window");
+    const details = document.createElement("pre");
+    details.className = "sync-diff";
+    const format = value => {
+      const text = value === undefined ? (zh ? "不存在" : "missing") : JSON.stringify(value);
+      return text.length > 200 ? text.slice(0, 200) + "…" : text;
+    };
+    const lines = differences.slice(0, 50).map(item =>
+      `${item.path}\n${zh ? "本地" : "Local"}: ${format(item.local)}\n${zh ? "云端" : "Cloud"}: ${format(item.cloud)}`);
+    if (differences.length > 50) lines.push(zh ? "还有更多差异未显示。" : "Additional differences are not shown.");
+    details.textContent = `${repoName}\n\n${lines.join("\n\n")}`;
+    popup.insertBefore(details, popup.querySelector(".glass-popup-buttons"));
+  });
+}
 
 function readPendingChanges() {
   const raw = localStorage.getItem(pendingSyncKey);
@@ -1035,11 +1086,9 @@ function assertSyncChangesUnchanged() {
 }
 
 function markCloudOverwrite(scope, changed) {
-  if (activeSyncCloudApplied && changed) {
-    activeSyncCloudApplied.add(scope);
-    if (readPendingChanges().some(change => change.scope === scope)) {
-      activeSyncCloudWins.add(scope);
-    }
+  if (activeSyncActions && changed) activeSyncActions.add("cloud");
+  if (activeSyncCloudWins && changed && readPendingChanges().some(change => change.scope === scope)) {
+    activeSyncCloudWins.add(scope);
   }
 }
 
@@ -1062,11 +1111,15 @@ function renderPendingSyncBubble() {
     positionPendingSyncBubble();
     return;
   }
-  const interrupted = localStorage.getItem(syncGuardKey);
+  const interrupted = !!localStorage.getItem(syncGuardKey) && !pendingSyncBusy;
   bubble.hidden = !changes.length && !interrupted;
-  bubble.textContent = currentLang === "zh"
-    ? `${changes.length} 条改动未上传${interrupted ? " · 同步暂停" : ""}`
-    : `${changes.length} unsynced ${changes.length === 1 ? "change" : "changes"}${interrupted ? " · Sync paused" : ""}`;
+  if (changes.length) {
+    bubble.textContent = currentLang === "zh"
+      ? `${changes.length} 条改动未上传${interrupted ? " · 同步暂停" : ""}`
+      : `${changes.length} unsynced ${changes.length === 1 ? "change" : "changes"}${interrupted ? " · Sync paused" : ""}`;
+  } else {
+    bubble.textContent = currentLang === "zh" ? "同步暂停" : "Sync paused";
+  }
   bubble.title = bubble.textContent;
   bubble.setAttribute("aria-label", bubble.title);
   positionPendingSyncBubble();
@@ -1102,11 +1155,13 @@ function openPendingSyncDetails() {
   const zh = currentLang === "zh";
   const interrupted = !!localStorage.getItem(syncGuardKey);
   showPopupWindow({
-    title: zh ? `${changes.length} 项改动待同步` : `${changes.length} pending changes`,
-    message: `<p class="pending-sync-warning"></p><ul class="pending-sync-list"></ul><p class="pending-sync-error"></p>`,
+    title: changes.length
+      ? (zh ? `${changes.length} 项改动待同步` : `${changes.length} pending changes`)
+      : (zh ? "同步暂停" : "Sync paused"),
+    message: `<ul class="pending-sync-list"></ul><p class="pending-sync-error"></p>`,
     buttons: [
-      { text: zh ? "关闭" : "Close", primary: true },
-      { text: interrupted ? (zh ? "检查后重试" : "Retry after checking") : (zh ? "同步" : "Sync"),
+      { text: zh ? "关闭" : "Close" },
+      { text: interrupted ? (zh ? "重试" : "Retry") : (zh ? "同步" : "Sync"), primary: true,
         onClick: () => { void runTrackedSync(true); } }
     ],
     onOutsideClick: overlay => overlay.remove()
@@ -1114,9 +1169,6 @@ function openPendingSyncDetails() {
   const popups = document.querySelectorAll(".glass-popup-overlay");
   const popup = popups[popups.length - 1];
   popup.querySelector(".glass-popup-window").classList.add("pending-sync-window");
-  popup.querySelector(".pending-sync-warning").textContent = zh
-    ? "同步以整份数据为单位，不能逐项合并；云端和本地较新的版本可能覆盖另一份。"
-    : "Sync works on whole files, not individual changes. A newer cloud or local version may overwrite the other.";
   const list = popup.querySelector(".pending-sync-list");
   changes.forEach(change => {
     const item = document.createElement("li");
@@ -1130,8 +1182,8 @@ function openPendingSyncDetails() {
   });
   if (interrupted) {
     popup.querySelector(".pending-sync-error").textContent = zh
-      ? "上次同步未能确认完成，云端可能只更新了一部分。自动同步已暂停；请先检查并备份本地和云端数据，再决定是否重试。"
-      : "The last sync did not complete successfully; the cloud may be partially updated. Automatic sync is paused. Check and back up both versions before retrying.";
+      ? "上次同步未完成，自动同步已暂停。"
+      : "The last sync did not finish. Automatic sync is paused.";
   }
 }
 
@@ -1207,9 +1259,6 @@ async function runTrackedSync(manual = false, lockHeld = false) {
   if (interrupted) {
     renderPendingSyncBubble();
     if (!manual) return;
-    if (!confirm(currentLang === "zh"
-      ? "上次同步可能只更新了部分云端文件。请先备份本地和云端数据；重试仍可能覆盖其中一份。确认继续？"
-      : "The previous sync may have partially updated cloud files. Back up both versions first; retrying may overwrite one. Continue?")) return;
   }
   let snapshot;
   try {
@@ -1222,7 +1271,7 @@ async function runTrackedSync(manual = false, lockHeld = false) {
   pendingSyncBusy = true;
   activeSyncChangeIds = JSON.stringify(snapshot.map(change => change.id));
   activeSyncCloudWins = new Set();
-  activeSyncCloudApplied = new Set();
+  activeSyncActions = new Set();
   const blocker = document.createElement("div");
   blocker.className = "sync-interaction-blocker";
   document.body.appendChild(blocker);
@@ -1243,44 +1292,33 @@ async function runTrackedSync(manual = false, lockHeld = false) {
       }
     }
     assertSyncChangesUnchanged();
-    if (activeSyncCloudWins.size) {
-      alert(currentLang === "zh"
-        ? "同步使用了云端版本，相关本地待上传改动已被云端整份数据覆盖。请保存其他草稿后刷新页面查看。"
-        : "Sync used the cloud version, overwriting the corresponding pending local changes. Save other drafts before refreshing.");
-    } else if (manual && activeSyncCloudApplied.size) {
-      alert(currentLang === "zh"
-        ? "已载入云端更新。请先保存未完成的草稿，再刷新页面查看最新数据。"
-        : "Cloud updates were loaded. Save unfinished drafts before refreshing to see the latest data.");
-    }
     const ids = new Set(snapshot.filter(change => result.has(change.scope)).map(change => change.id));
     const remaining = readPendingChanges().filter(change => !ids.has(change.id));
     localStorage.setItem(pendingSyncKey, JSON.stringify(remaining));
     localStorage.removeItem(syncGuardKey);
-    if (manual) {
-      showStatusMessage(remaining.length
-        ? (currentLang === "zh" ? `仍有 ${remaining.length} 项改动未同步。` : `${remaining.length} changes remain unsynced.`)
-        : (currentLang === "zh" ? "同步完成。" : "Sync completed."), remaining.length ? "info" : "success", 6000);
-    } else if (snapshot.length) {
-      showStatusMessage(currentLang === "zh"
-        ? "已按现有规则同步；较新的整份数据可能覆盖了另一份。"
-        : "Synced using the existing rules; a newer whole-file version may have overwritten the other.", "info", 8000);
+    if (manual || snapshot.length || activeSyncActions.size) {
+      const messages = [];
+      if (activeSyncActions.has("cloud")) messages.push(currentLang === "zh" ? "已载入云端数据" : "Cloud data loaded");
+      if (activeSyncActions.has("upload")) messages.push(currentLang === "zh" ? "本地数据已上传" : "Local data uploaded");
+      if (remaining.length) messages.push(currentLang === "zh" ? `仍有 ${remaining.length} 项改动未同步` : `${remaining.length} changes remain unsynced`);
+      if (!messages.length) messages.push(currentLang === "zh" ? "同步完成" : "Sync completed");
+      showStatusMessage(messages.join(currentLang === "zh" ? "；" : "; ") + (currentLang === "zh" ? "。" : "."), remaining.length ? "info" : "success", 6000);
     }
     return true;
   } catch (error) {
     console.error("Sync interrupted:", error);
-    if (activeSyncCloudWins.size) {
-      alert(currentLang === "zh"
-        ? "同步中断前，部分本地待上传改动可能已被云端数据覆盖。请检查本地和云端数据及备份。"
-        : "Before sync was interrupted, cloud data may have overwritten pending local changes. Check both versions and your backups.");
-    }
-    showStatusMessage(currentLang === "zh"
-      ? "同步未完成，自动同步已暂停；请点击悬浮提示查看。"
-      : "Sync did not finish. Automatic sync is paused; open the sync bubble for details.", "error", 10000);
+    showStatusMessage(activeSyncCloudWins.size
+      ? (currentLang === "zh"
+        ? "同步未完成，部分本地改动可能已被云端覆盖。自动同步已暂停。"
+        : "Sync did not finish; cloud data may have overwritten some local changes. Automatic sync is paused.")
+      : (currentLang === "zh"
+        ? "同步未完成，自动同步已暂停。"
+        : "Sync did not finish. Automatic sync is paused."), "error", 10000);
   } finally {
     pendingSyncBusy = false;
     activeSyncChangeIds = null;
     activeSyncCloudWins = null;
-    activeSyncCloudApplied = null;
+    activeSyncActions = null;
     blocker.remove();
     updateSyncProgress(0, true);
     renderPendingSyncBubble();
@@ -1349,26 +1387,33 @@ async function smartSync(selectedRepos, token, options = {}) {
       }
 
       // if both local and cloud exist
-      if (!push && cloud) {
+      if (!push && cloud && !cloudDeleted && !local) {
+        assertSyncChangesUnchanged();
+        await saveLocalJsonData("ledger-personal-settings.json", cloud);
+        markCloudOverwrite("personal", true);
+        const cloudImages = cloud.homeImages || [];
+        await pullFolderFromCloud("homeImages", repoName, cloudImages, token);
+        await cleanupLocalFolder("homeImages", cloudImages);
+      } else if (!push && cloud && !cloudDeleted) {
 
         const sameCreated = local.createdAt === cloud.createdAt;
 
         if (sameCreated) {
-          // createdAt same → choose the one with newer updatedAt
-          if (local.updatedAt > cloud.updatedAt) {
-            console.log(`[${repoName}] createdAt same → local newer → using local`);
-            const cloudUpdatedStr = new Date(cloud.updatedAt).toString();
-            const localUpdatedStr = new Date(local.updatedAt).toString();
-            console.log(cloudUpdatedStr, localUpdatedStr, local.updatedAt > cloud.updatedAt)
-
+          let useCloud;
+          if (local.updatedAt === cloud.updatedAt) {
+            const differences = getSyncDifferences(local, cloud);
+            if (differences.length) useCloud = await chooseSyncConflict(`${repoName} · ${currentLang === "zh" ? "个人设置" : "Personal settings"}`, differences);
+          } else {
+            useCloud = cloud.updatedAt > local.updatedAt;
+          }
+          if (useCloud === false) {
             await githubUploadFile(repoName, "ledger-personal-settings.json", local, token);
 
             const localImages = local.homeImages || [];
             await pushFolderToCloud("homeImages", repoName, localImages, token);
             await cleanupCloudFolder("homeImages", repoName, localImages, token);
 
-          } else {
-            console.log(`[${repoName}] cloud newer or identical → using cloud`);
+          } else if (useCloud === true) {
             assertSyncChangesUnchanged();
             markCloudOverwrite("personal", JSON.stringify(local) !== JSON.stringify(cloud));
             await saveLocalJsonData("ledger-personal-settings.json", cloud);
@@ -1549,8 +1594,6 @@ async function smartSync(selectedRepos, token, options = {}) {
             settingsMap = await loadLocalJsonData("ledger-settings.json", {});
             await githubUploadFile(repoName, "ledger-settings.json", settingsMap[repoId], token);
 
-            showStatusMessage('Local data successfully synced to cloud', "success");
-
             localLogMap[repoId] = [];
             lastSyncedMap[repoId] = Date.now();
             await saveLocalJsonData("localLogMap.json", localLogMap);
@@ -1583,8 +1626,6 @@ async function smartSync(selectedRepos, token, options = {}) {
 
             settingsMap[repoId] = remoteSettings;
             await saveLocalJsonData("ledger-settings.json", settingsMap);
-            showStatusMessage('Successfully retrieved data from cloud', "success");
-
             localLogMap[repoId] = [];
             lastSyncedMap[repoId] = Date.now();
             await saveLocalJsonData("localLedgerDataMap.json", localLedgerDataMap);
@@ -1613,20 +1654,17 @@ async function smartSync(selectedRepos, token, options = {}) {
 
             let useCloud;
 
-            // If identical → no popup needed
-            if ((remoteSettings.createdAt > localSettings.createdAt) || (sameCreated && (remoteSettings.updatedAt >= localSettings.updatedAt))) {
-              console.log(`[${repoName}] Cloud newer or identical → using cloud`);
-              assertSyncChangesUnchanged();
-              markCloudOverwrite(String(repoId), JSON.stringify(localLedgerData) !== JSON.stringify(cloudLedgerData) || JSON.stringify(localSettings) !== JSON.stringify(remoteSettings));
-              localLedgerDataMap[repoId] = cloudLedgerData;
-              settingsMap[repoId] = remoteSettings;
-              await saveLocalJsonData("ledger-settings.json", settingsMap);
-              showStatusMessage('Successfully retrieved data from cloud', "success");
-
+            if (sameCreated && sameUpdated) {
+              const differences = getSyncDifferences(
+                { settings: localSettings, entries: localLedgerData },
+                { settings: remoteSettings, entries: cloudLedgerData }
+              );
+              if (differences.length) useCloud = await chooseSyncConflict(`${repoName} · ${currentLang === "zh" ? "账本" : "Ledger"}`, differences);
+            } else if (sameCreated) {
+              useCloud = !push && remoteSettings.updatedAt > localSettings.updatedAt;
             } else {
-
               if (push) {
-                useCloud = false; // force pushing to cloud
+                useCloud = false;
               } else {
                 const cloudCreatedStr = new Date(remoteSettings.createdAt).toString();
                 const localCreatedStr = new Date(localSettings.createdAt).toString();
@@ -1677,26 +1715,21 @@ async function smartSync(selectedRepos, token, options = {}) {
                 });
               }
 
-              if (useCloud) {
-                console.log(`[${repoName}] User chose cloud → overwrite local`);
-                assertSyncChangesUnchanged();
-                markCloudOverwrite(String(repoId), JSON.stringify(localLedgerData) !== JSON.stringify(cloudLedgerData) || JSON.stringify(localSettings) !== JSON.stringify(remoteSettings));
-                localLedgerDataMap[repoId] = cloudLedgerData;
-                settingsMap[repoId] = remoteSettings;
-                await saveLocalJsonData("ledger-settings.json", settingsMap);
-                showStatusMessage('Successfully retrieved data from cloud', "success");
-
-              } else {
-                console.log(`[${repoName}] User chose local → overwrite cloud`);
-
-                settingsMap[repoId] = localSettings;
-                await githubUploadFile(repoName, "ledger-settings.json", settingsMap[repoId], token);
-                showStatusMessage('Local data successfully synced to cloud', "success");
-
-                // Upload entire local DB to cloud
-                if (token && !repo.skipSync) {
-                  await githubUploadFile(repoName, "ledger-data.json", localLedgerData, token);
-                }
+            }
+            if (useCloud === true) {
+              assertSyncChangesUnchanged();
+              markCloudOverwrite(String(repoId), getSyncDifferences(
+                { settings: localSettings, entries: localLedgerData },
+                { settings: remoteSettings, entries: cloudLedgerData }
+              ).length > 0);
+              localLedgerDataMap[repoId] = cloudLedgerData;
+              settingsMap[repoId] = remoteSettings;
+              await saveLocalJsonData("ledger-settings.json", settingsMap);
+            } else if (useCloud === false) {
+              settingsMap[repoId] = localSettings;
+              await githubUploadFile(repoName, "ledger-settings.json", settingsMap[repoId], token);
+              if (token && !repo.skipSync) {
+                await githubUploadFile(repoName, "ledger-data.json", localLedgerData, token);
               }
             }
 
@@ -1871,6 +1904,7 @@ async function githubUploadFile(repoName, path, data, token, message = null) {
     throw new Error(`GitHub upload failed (${putRes.status}): ${repoName}/${path}`);
   }
   assertSyncChangesUnchanged();
+  if (activeSyncActions) activeSyncActions.add("upload");
 }
 
 async function blobToBase64(blob) {
@@ -2268,7 +2302,7 @@ async function init() {
     try {
       const settings = await loadLocalJsonData("ledger-personal-settings.json", null);
       settings.baseCurrency = currencySelect.value;
-      settings.updatedAt = Date.now();
+      settings.updatedAt = nextSyncTimestamp(settings.updatedAt ?? 0);
       await saveLocalJsonData("ledger-personal-settings.json", settings);
       baseCurrency = currencySelect.value;
       exchangeRateRequest = null;
@@ -4252,16 +4286,18 @@ async function saveEntry() {
         }
 
         // Remove entry from old merchant
-        settingsMap[repoId].merchants[oldMerchant] =
-          settingsMap[repoId].merchants[oldMerchant].filter(id => id !== entryId);
+        if (settingsMap[repoId].merchants[oldMerchant]) {
+          settingsMap[repoId].merchants[oldMerchant] =
+            settingsMap[repoId].merchants[oldMerchant].filter(id => id !== entryId);
 
-        if (settingsMap[repoId].merchants[oldMerchant].length === 0) {
-          delete settingsMap[repoId].merchants[oldMerchant];
+          if (settingsMap[repoId].merchants[oldMerchant].length === 0) {
+            delete settingsMap[repoId].merchants[oldMerchant];
+          }
         }
       }
     }
 
-    settingsMap[repoId].updatedAt = Date.now();
+    settingsMap[repoId].updatedAt = nextSyncTimestamp(settingsMap[repoId].updatedAt ?? 0);
 
     // Persist
     await saveLocalJsonData("ledger-settings.json", settingsMap);
@@ -5479,7 +5515,7 @@ async function toggleBookmark() {
     personalSettings.favourites.push({ name, title, options });
   }
 
-  personalSettings.updatedAt = Date.now();
+  personalSettings.updatedAt = nextSyncTimestamp(personalSettings.updatedAt ?? 0);
 
   await saveLocalJsonData("ledger-personal-settings.json", personalSettings);
   queueSyncChange({ syncPersonalSettings: true }, `${exists ? "取消收藏" : "收藏"}页面：${title}`, `${exists ? "Removed favourite" : "Favourited page"}: ${title}`);
@@ -6549,7 +6585,7 @@ async function deleteEntry(repoId, entryId) {
   // Remove from settings tags
   removeEntryFromTagMap(settingsMap, repoId, entry);
 
-  settingsMap[repoId].updatedAt = Date.now();
+  settingsMap[repoId].updatedAt = nextSyncTimestamp(settingsMap[repoId].updatedAt ?? 0);
 
   // Persist both
   await saveLocalJsonData("localLedgerDataMap.json", localLedgerDataMap);
@@ -7989,7 +8025,7 @@ function renderAccountDetailContent(repoId, accountType, accountId, tabKey = "al
         }
         setCyclePaid(repoId, accountType, accountId, cycleStart, checkbox.checked);
 
-        settingsMap[repoId].updatedAt = Date.now();
+        settingsMap[repoId].updatedAt = nextSyncTimestamp(settingsMap[repoId].updatedAt ?? 0);
         await saveLocalJsonData("ledger-settings.json", settingsMap);
         queueSyncChange({ repoId }, `更新信用卡还款状态：${account.name}`, `Updated credit card payment status: ${account.name}`);
 
@@ -9163,7 +9199,7 @@ async function saveAccountEdits(repoId, accountType, accountId) {
   }
 
   // UPDATE TIMESTAMP
-  settingsMap[repoId].updatedAt = Date.now();
+  settingsMap[repoId].updatedAt = nextSyncTimestamp(settingsMap[repoId].updatedAt ?? 0);
 
   // Save locally and mark the change for synchronization.
   await saveLocalJsonData("ledger-settings.json", settingsMap);
@@ -9858,7 +9894,7 @@ function createCategoryInputRow(activeRepoId, task, type, title, hasSecondary, o
       settingsMap[activeRepoId][type] = updated;
     }
 
-    settingsMap[activeRepoId].updatedAt = Date.now();
+    settingsMap[activeRepoId].updatedAt = nextSyncTimestamp(settingsMap[activeRepoId].updatedAt ?? 0);
     await saveLocalJsonData("ledger-settings.json", settingsMap);
     queueSyncChange({ repoId: activeRepoId }, `${options.label ? "修改" : "新增"}${title}：${name}`, `${options.label ? "Edited" : "Added"} ${title}: ${name}`);
     loadLabels(activeRepoId, task, type, title);
@@ -10077,7 +10113,7 @@ function handleDeleteClick(block, activeRepoId, task, type, title, hasSecondary)
           }
 
           settingsMap[activeRepoId][type] = categories;
-          settingsMap[activeRepoId].updatedAt = Date.now();
+          settingsMap[activeRepoId].updatedAt = nextSyncTimestamp(settingsMap[activeRepoId].updatedAt ?? 0);
           await saveLocalJsonData("ledger-settings.json", settingsMap);
           queueSyncChange({ repoId: activeRepoId }, `删除${title}：${[...primaryToDelete, ...secondaryToDelete.map(item => item.name)].join("、")}`, `Deleted ${title}: ${[...primaryToDelete, ...secondaryToDelete.map(item => item.name)].join(", ")}`);
 
@@ -10244,7 +10280,7 @@ function createCategoryRow(name, icon, parentWrapper, block, activeRepoId, task,
       }
 
       settingsMap[activeRepoId][type] = updatedCategories;
-      settingsMap[activeRepoId].updatedAt = Date.now();
+      settingsMap[activeRepoId].updatedAt = nextSyncTimestamp(settingsMap[activeRepoId].updatedAt ?? 0);
       await saveLocalJsonData("ledger-settings.json", settingsMap);
       queueSyncChange({ repoId: activeRepoId }, `删除分类：${name}`, `Deleted category: ${name}`);
 
@@ -10973,7 +11009,7 @@ async function setLanguage(lang, sync = true) {
   if (sync) {
     const personalSettings = await loadLocalJsonData("ledger-personal-settings.json", null);
     personalSettings.language = currentLang;
-    personalSettings.updatedAt = Date.now();
+    personalSettings.updatedAt = nextSyncTimestamp(personalSettings.updatedAt ?? 0);
     await saveLocalJsonData("ledger-personal-settings.json", personalSettings);
     queueSyncChange({ syncPersonalSettings: true }, `更改语言：${lang}`, `Changed language: ${lang}`);
   }
@@ -11018,7 +11054,7 @@ async function adjustFontsize(delta, sync = true) {
     } else {
       personalSettings.fontsizeDesktop = newSize;
     }
-    personalSettings.updatedAt = Date.now();
+    personalSettings.updatedAt = nextSyncTimestamp(personalSettings.updatedAt ?? 0);
     await saveLocalJsonData("ledger-personal-settings.json", personalSettings);
     queueSyncChange({ syncPersonalSettings: true }, `更改字体大小：${newSize}`, `Changed font size: ${newSize}`);
   }
@@ -11056,7 +11092,7 @@ function openColorPicker() {
     debounceTimer = setTimeout(async () => {
       const personalSettings = await loadLocalJsonData("ledger-personal-settings.json", null);
       personalSettings.themeColor = chosenColor;
-      personalSettings.updatedAt = Date.now();
+      personalSettings.updatedAt = nextSyncTimestamp(personalSettings.updatedAt ?? 0);
       await saveLocalJsonData("ledger-personal-settings.json", personalSettings);
       queueSyncChange({ syncPersonalSettings: true }, `更改主题颜色：${chosenColor}`, `Changed theme color: ${chosenColor}`);
     }, 500); // adjust delay as needed
@@ -11079,7 +11115,7 @@ async function resetThemeColor() {
 
   const personalSettings = await loadLocalJsonData("ledger-personal-settings.json", null);
   personalSettings.themeColor = defaultColor;
-  personalSettings.updatedAt = Date.now();
+  personalSettings.updatedAt = nextSyncTimestamp(personalSettings.updatedAt ?? 0);
   await saveLocalJsonData("ledger-personal-settings.json", personalSettings);
   queueSyncChange({ syncPersonalSettings: true }, "重置主题颜色", "Reset theme color");
 }
@@ -11240,7 +11276,7 @@ async function saveHomeImages() {
   const personalSettings = await loadLocalJsonData("ledger-personal-settings.json", null);
 
   personalSettings.homeImages = newPaths;
-  personalSettings.updatedAt = Date.now();
+  personalSettings.updatedAt = nextSyncTimestamp(personalSettings.updatedAt ?? 0);
   await saveLocalJsonData("ledger-personal-settings.json", personalSettings);
   queueSyncChange({ syncPersonalSettings: true }, "更新首页图片", "Updated home images");
 
@@ -12190,7 +12226,7 @@ async function setColorScheme(scheme, sync = true) {
   if (sync) {
     const personalSettings = await loadLocalJsonData("ledger-personal-settings.json", null);
     personalSettings.colorScheme = scheme;
-    personalSettings.updatedAt = Date.now();
+    personalSettings.updatedAt = nextSyncTimestamp(personalSettings.updatedAt ?? 0);
     await saveLocalJsonData("ledger-personal-settings.json", personalSettings);
     queueSyncChange({ syncPersonalSettings: true }, `更改配色方案：${scheme}`, `Changed color scheme: ${scheme}`);
   }
@@ -12570,6 +12606,7 @@ function showPopupWindow({ title, message, buttons = [], onOutsideClick }) {
   requestAnimationFrame(() => {
     popup.classList.add("show");
   });
+  return overlay;
 }
 
 function showStatusMessage(message, type = 'info', duration = 2000) {
@@ -14191,32 +14228,40 @@ async function syncGroceryWithCloud(repo, hasPendingChanges) {
   const sameCreated = localObj.createdAt === cloudObj.createdAt;
   const sameUpdated = localObj.lastUpdatedAt === cloudObj.lastUpdatedAt;
 
-  // If both timestamps match → same version → skip popup
   if (sameCreated && sameUpdated) {
+    const differences = getSyncDifferences(localObj, cloudObj);
+    if (differences.length) {
+      const useCloud = await chooseSyncConflict(`${repoName} · ${currentLang === "zh" ? "购物搜索" : "Grocery search"}`, differences);
+      if (useCloud) {
+        assertSyncChangesUnchanged();
+        await saveLocalJsonData("grocery.json", cloudObj);
+        markCloudOverwrite("grocery", true);
+        completed++;
+        updateSyncProgress(Math.round((completed / total) * 100));
+        return cloudObj;
+      }
+      await githubUploadFile(repoName, "GrocerySearch.json", localObj, token);
+    }
     completed++;
     updateSyncProgress(Math.round((completed / total) * 100));
-    return cloudObj; // identical, choose local or cloud doesn't matter
+    return localObj;
   }
 
-  // If the creation but cloud version newer → skip popup and use cloud
-  if ((cloudObj.createdAt > localObj.createdAt) || (sameCreated && (cloudObj.lastUpdatedAt >= localObj.lastUpdatedAt))) {
-    showStatusMessage(
-      currentLang === "en" ? "Cloud version is newer and will overwrite the local data" : "云端版本较新，将覆盖本地数据",
-      "success"
-    );
-    
+  if ((cloudObj.createdAt > localObj.createdAt) || (sameCreated && cloudObj.lastUpdatedAt > localObj.lastUpdatedAt)) {
     assertSyncChangesUnchanged();
     await saveLocalJsonData("grocery.json", cloudObj); // overwrite local data
     markCloudOverwrite("grocery", true);
-    
-    showStatusMessage(
-      currentLang === "en" ? "Cloud sync successful" : "云端同步成功",
-      "success"
-    );
 
     completed++;
     updateSyncProgress(Math.round((completed / total) * 100));
     return cloudObj;
+  }
+
+  if (sameCreated) {
+    await githubUploadFile(repoName, "GrocerySearch.json", localObj, token);
+    completed++;
+    updateSyncProgress(Math.round((completed / total) * 100));
+    return localObj;
   }
 
   const cloudCreatedStr = new Date(cloudObj.createdAt).toString();
@@ -14272,11 +14317,6 @@ async function syncGroceryWithCloud(repo, hasPendingChanges) {
     await saveLocalJsonData("grocery.json", cloudObj);
     markCloudOverwrite("grocery", true);
     
-    showStatusMessage(
-      currentLang === "en" ? "Cloud sync successful" : "云端同步成功",
-      "success"
-    );
-
     completed++;
     updateSyncProgress(Math.round((completed / total) * 100));
     return cloudObj;
@@ -14284,11 +14324,6 @@ async function syncGroceryWithCloud(repo, hasPendingChanges) {
 
     if (token && !repo.skipSync) await githubUploadFile(repoName, "GrocerySearch.json", localObj, token);
 
-    showStatusMessage(
-      currentLang === "en" ? "Cloud sync successful" : "云端同步成功",
-      "success"
-    );
-    
     completed++;
     updateSyncProgress(Math.round((completed / total) * 100));
     return localObj;
@@ -14358,8 +14393,8 @@ async function RenderGrocerySearch() {
   };
 
   async function saveGroceryChange(zh, en) {
-    groceryData.lastUpdatedAt = new Date().toISOString();
     try {
+      groceryData.lastUpdatedAt = new Date(nextSyncTimestamp(Date.parse(groceryData.lastUpdatedAt))).toISOString();
       const pending = readPendingChanges().find(change => change.scope === "grocery");
       if (pending && pending.repoId !== String(repo.id)) {
         throw new Error("Grocery changes belong to another ledger");
@@ -15804,7 +15839,7 @@ function OpenInterestRateCal() {
         throw new TypeError("Personal settings must be an object");
       }
       personalSettings[savedCalculationsProperty] = savedCalculations;
-      personalSettings.updatedAt = Date.now();
+      personalSettings.updatedAt = nextSyncTimestamp(personalSettings.updatedAt ?? 0);
       await saveLocalJsonData("ledger-personal-settings.json", personalSettings);
       if (refreshList) await loadSavedCalculations();
       queueSyncChange({ syncPersonalSettings: true }, "更新保存的利息计算", "Updated saved interest calculations");
@@ -16843,7 +16878,7 @@ async function setLoyaltySortMode(sortMode) {
   const personalSettings = await loadLocalJsonData("ledger-personal-settings.json", null);
 
   personalSettings.loyaltySortMode = sortMode;
-  personalSettings.updatedAt = Date.now();
+  personalSettings.updatedAt = nextSyncTimestamp(personalSettings.updatedAt ?? 0);
 
   await saveLocalJsonData("ledger-personal-settings.json", personalSettings);
   queueSyncChange({ syncPersonalSettings: true }, "更改会员排序方式", "Changed loyalty sort mode");
@@ -16988,7 +17023,7 @@ async function saveNewLoyaltyProgram() {
     details
   });
 
-  settingsMap[repoId].updatedAt = Date.now();
+  settingsMap[repoId].updatedAt = nextSyncTimestamp(settingsMap[repoId].updatedAt ?? 0);
   await saveLocalJsonData("ledger-settings.json", settingsMap);
   queueSyncChange({ repoId }, `新增会员：${name}`, `Added loyalty program: ${name}`);
 
@@ -17154,7 +17189,7 @@ async function saveLoyaltyEdit(id, repoId) {
   const p = programs.find(x => x.id === id);
   Object.assign(p, updated);
 
-  settingsMap[repoId].updatedAt = Date.now();
+  settingsMap[repoId].updatedAt = nextSyncTimestamp(settingsMap[repoId].updatedAt ?? 0);
   await saveLocalJsonData("ledger-settings.json", settingsMap);
   queueSyncChange({ repoId }, `修改会员：${p.name}`, `Edited loyalty program: ${p.name}`);
 
@@ -17168,7 +17203,7 @@ async function deleteLoyaltyProgram(id, repoId) {
 
   repo.accounts.loyaltyPrograms = programs.filter(p => p.id !== id);
 
-  settingsMap[repoId].updatedAt = Date.now();
+  settingsMap[repoId].updatedAt = nextSyncTimestamp(settingsMap[repoId].updatedAt ?? 0);
   await saveLocalJsonData("ledger-settings.json", settingsMap);
   queueSyncChange({ repoId }, `删除会员：${programs.find(item => item.id === id)?.name || id}`, `Deleted loyalty program: ${programs.find(item => item.id === id)?.name || id}`);
 

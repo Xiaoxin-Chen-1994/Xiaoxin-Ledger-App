@@ -407,7 +407,8 @@ label {
   overflow-wrap: anywhere;
 }
 
-.glass-popup-window.pending-sync-window {
+.glass-popup-window.pending-sync-window,
+.glass-popup-window.sync-conflict-window {
   box-sizing: border-box;
   width: min(360px, calc(100vw - 24px));
   max-height: calc(100vh - 24px);
@@ -415,8 +416,11 @@ label {
   overflow-wrap: anywhere;
 }
 
-.pending-sync-warning {
-  font-size: 0.85em;
+.sync-diff {
+  max-height: 45vh;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .sync-interaction-blocker {
