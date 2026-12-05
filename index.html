@@ -33,6 +33,11 @@
       <button id="save-btn-headerbar" class="header-right-button header-icon-button" aria-label="保存" style="display:none;"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12l4 4L19 6"/></svg></button>
       <button id="search-btn-headerbar" class="header-right-button header-icon-button" onclick="searchEntry()" aria-label="搜索" style="display:none;"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 4.5 4.5"/></svg></button>
       <button id="manage-btn-headerbar" class="header-right-button header-icon-button" aria-label="管理账户" title="管理账户" style="display:none;"></button>
+      <button id="accounts-settings-btn" class="header-right-button header-icon-button" aria-label="账户设置" title="账户设置" aria-haspopup="true" aria-expanded="false" aria-controls="accounts-settings-menu" style="display:none;"></button>
+      <div id="accounts-settings-menu" class="accounts-settings-menu" hidden>
+        <button type="button" id="accounts-sort-action"></button>
+        <button type="button" id="accounts-add-action"></button>
+      </div>
       <button id="delete-btn-headerbar" class="header-right-button" style="display:none;">删除</button>
       <button id="add-btn-headerbar" class="header-right-button header-icon-button" aria-label="添加" style="display:none;"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
     </div>

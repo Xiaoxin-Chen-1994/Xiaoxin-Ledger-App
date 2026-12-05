@@ -5150,7 +5150,7 @@ button.secondary {
 #accounts-page .account-type-cards {
   display: grid;
   --overview-card-gap: 0.55rem;
-  --overview-card-min: 12rem;
+  --overview-card-min: 9rem;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--overview-card-min)), 1fr));
   gap: var(--overview-card-gap);
 }
@@ -5159,14 +5159,12 @@ button.secondary {
   grid-template-columns: repeat(auto-fill, minmax(min(100%, max(var(--overview-card-min), (100% - 2 * var(--overview-card-gap)) / 3)), 1fr));
 }
 
-#home-kanban-list .kanban-row,
-#home-kanban-list .kanban-row[data-kanban-index="1"],
-#home-kanban-list .kanban-row[data-kanban-index="2"] {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) fit-content(50%);
-  align-content: start;
-  align-items: start;
-  gap: 0.15rem 0.5rem;
+#home-kanban-list .kanban-row {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  align-items: stretch;
+  gap: 0.15rem;
   min-height: 0;
   margin: 0;
   padding: 0.55rem 0.65rem;
@@ -5183,7 +5181,6 @@ button.secondary {
 }
 
 #home-kanban-list .kanban-row[data-kanban-index="2"] {
-  grid-column: auto;
   border-left-color: #6d79c7;
 }
 
@@ -5196,13 +5193,17 @@ button.secondary {
   transform: none;
 }
 
-.kanban-tile-heading {
-  display: contents;
+.kanban-tile-content {
+  display: flex;
+  flex: 1 1 auto;
+  flex-wrap: nowrap;
+  align-content: stretch;
+  align-items: flex-start;
+  gap: 0.15rem 0.5rem;
+  min-width: 0;
 }
 
 #home-kanban-list .kanban-title {
-  grid-column: 1 / -1;
-  grid-row: 1;
   min-width: 0;
   overflow: visible;
   color: var(--text);
@@ -5213,34 +5214,57 @@ button.secondary {
 }
 
 #home-kanban-list .kanban-sub {
-  grid-column: 1;
-  grid-row: 2;
+  flex: 1 1 0;
   min-width: 0;
-  container-type: inline-size;
+  max-width: 100%;
   overflow: visible;
   color: var(--muted);
   font-size: calc(var(--font-size) * 0.9);
   line-height: calc(var(--font-size) * 1.136364);
-  white-space: normal;
+  white-space: nowrap;
   overflow-wrap: anywhere;
 }
 
 #home-kanban-list .kanban-date-line {
   display: block;
-  font-size: min(calc(var(--font-size) * 0.9), 11cqi);
-  white-space: nowrap;
+  white-space: inherit;
 }
 
 .kanban-tile-metrics {
-  grid-column: 2;
-  grid-row: 2;
+  flex: 0 0 max-content;
+  align-self: flex-end;
   display: grid;
-  grid-template-columns: max-content minmax(0, 1fr);
+  grid-template-columns: max-content max-content;
+  justify-content: end;
   align-items: baseline;
   min-width: 0;
+  max-width: 100%;
   gap: 0 0.25rem;
   margin: 0;
   padding: 0;
+}
+
+#home-kanban-list.overview-compact-dates .kanban-sub {
+  font-size: calc(var(--font-size) * 0.8);
+}
+
+#home-kanban-list.overview-wrapped .kanban-tile-content {
+  flex-direction: column;
+}
+
+#home-kanban-list.overview-wrapped .kanban-sub {
+  flex: 0 0 auto;
+  width: 100%;
+  white-space: normal;
+}
+
+#home-kanban-list.overview-wrapped .kanban-tile-metrics {
+  flex: 0 0 auto;
+  align-self: stretch;
+  width: 100%;
+  margin-top: auto;
+  grid-template-columns: max-content minmax(0, 1fr);
+  justify-content: stretch;
 }
 
 #home-kanban-list .kanban-income {
@@ -5266,12 +5290,16 @@ button.secondary {
   color: inherit;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+
+#home-kanban-list.overview-wrapped .kanban-tile-metrics strong {
   text-align: right;
 }
 
 #home-kanban-list .kanban-conversion-warning {
-  grid-column: 1 / -1;
   color: var(--red);
   font-size: calc(var(--font-size) * 0.8);
   overflow-wrap: anywhere;
@@ -5913,6 +5941,91 @@ button.secondary {
   border-radius: var(--radius);
 }
 
+#accounts-page .account-management-hint {
+  flex: 1 1 0;
+  min-width: 0;
+  margin: 0;
+  color: var(--muted);
+  font-size: calc(var(--font-size) * 0.8);
+}
+
+#accounts-page .account-sort-toolbar {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.25rem 0;
+  background: var(--bg);
+}
+
+#accounts-page .account-sort-toolbar button {
+  flex: 0 0 auto;
+  padding: 0.55rem 0.85rem;
+}
+
+#accounts-page .account-card.sorting {
+  cursor: grab;
+  touch-action: none;
+}
+
+#accounts-page .account-card.sorting .account-row {
+  cursor: grab;
+}
+
+#accounts-page .account-card.dragging {
+  opacity: 0.45;
+}
+
+#accounts-page .account-card.drop-inside .account-row {
+  box-shadow: inset 0 0 0 3px var(--primary);
+  background: color-mix(in srgb, var(--primary) 12%, var(--card));
+}
+
+#accounts-page .account-drag-preview {
+  position: absolute;
+  z-index: 1100;
+  pointer-events: none;
+  transition: transform 0.12s ease;
+}
+
+#accounts-page .account-drag-preview.is-nesting {
+  transform: scale(0.7);
+}
+
+.accounts-settings-menu {
+  position: absolute;
+  top: 100%;
+  right: 0;
+  z-index: 1;
+  min-width: 9rem;
+  padding: 0.3rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--card);
+  box-shadow: var(--shadow);
+}
+
+.accounts-settings-menu[hidden] {
+  display: none;
+}
+
+.accounts-settings-menu button {
+  display: block;
+  width: 100%;
+  padding: 0.6rem;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  white-space: nowrap;
+}
+
+.accounts-settings-menu button:hover,
+.accounts-settings-menu button:focus-visible {
+  background: color-mix(in srgb, var(--primary) 12%, var(--card));
+}
+
 #accounts-page .account-row {
   box-sizing: border-box;
   height: 100%;
@@ -5985,10 +6098,21 @@ button.secondary {
   width: calc(var(--font-size) * 1.4);
 }
 
+#accounts-page .account-header-content {
+  display: flex;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 0.35rem;
+  min-width: 0;
+}
+
 #accounts-page .account-title {
   display: block;
-  flex: 1 1 0;
-  min-width: min(100%, 2em);
+  flex: 1 1 max-content;
+  min-width: min(100%, max-content);
+  max-width: 100%;
+  text-align: left;
   font-size: calc(var(--font-size) * 1);
   font-weight: 600;
   line-height: 1.4;
@@ -6001,19 +6125,27 @@ button.secondary {
 }
 
 #accounts-page .account-notes {
-  font-size: calc(var(--font-size) * 0.8);
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  max-height: 4.2em;
+  font: inherit;
+  font-size: calc(var(--font-size) * 0.75);
+  color: color-mix(in srgb, var(--text) 45%, var(--card));
   margin-left: calc(var(--font-size) * 1.4 + 0.35rem);
   line-height: 1.4;
-  white-space: nowrap;
+  text-align: left;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 #accounts-page .account-sum {
-  flex: 0 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-align: right;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  flex: 0 1 max-content;
+  min-width: min(100%, max-content);
+  max-width: 100%;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
   font-size: calc(var(--font-size) * 1);
   line-height: 1.4;
   font-variant-numeric: tabular-nums;
@@ -6205,11 +6337,13 @@ button.secondary {
 }
 
 #nav-settings,
-#manage-btn-headerbar {
+#manage-btn-headerbar,
+#accounts-settings-btn {
   --nav-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M10 2.5h4l.5 2.2 1.5.6 1.9-1.2 2 2L18.7 8l.6 1.5 2.2.5v4l-2.2.5-.6 1.5 1.2 1.9-2 2-1.9-1.2-1.5.6-.5 2.2h-4l-.5-2.2-1.5-.6-1.9 1.2-2-2L5.3 16l-.6-1.5-2.2-.5v-4l2.2-.5L5.3 8 4.1 6.1l2-2L8 5.3l1.5-.6z'/%3E%3Ccircle cx='12' cy='12' r='3'/%3E%3C/svg%3E");
 }
 
-#manage-btn-headerbar::before {
+#manage-btn-headerbar::before,
+#accounts-settings-btn::before {
   content: "";
   display: block;
   width: 1.3rem;

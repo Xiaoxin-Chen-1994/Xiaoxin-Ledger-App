@@ -77,6 +77,8 @@ let settingsMap = null;
 let currentUser = null;
 let userEmail = null;
 let currentLang = 'zh';
+let accountManagementActive = false;
+let accountManagementBusy = false;
 let userDoc = null; // this variable will contain all data under this userId in the Users collection
 let householdDocs = {}; // this variable will contain all data of each household to which this userId has access
 
@@ -3700,18 +3702,20 @@ async function saveEntry() {
   const accountInfos = inputType === "transfer"
     ? [ws.transfer.fromAccountInfo, ws.transfer.toAccountInfo]
     : [ws[inputType].accountInfo];
-  if (accountInfos.some(info => !info?.account || (info.account["sub-accounts"] || []).length)) {
-    showStatusMessage(currentLang === "zh"
-      ? "有子账户的主账户不能用于记账，请选择子账户。"
-      : "An account with sub-accounts cannot hold entries. Select a sub-account.", "error", 4000);
-    return;
-  }
-  if (accountInfos.some(info => !findAccountById(repoId, info.account.id))) {
+  const resolvedAccounts = accountInfos.map(info => findAccountById(repoId, info?.account?.id));
+  if (resolvedAccounts.some(info => !info)) {
     showStatusMessage(currentLang === "zh"
       ? "账户无法确定，请重新选择账户后保存。"
       : "The account could not be identified. Select an account before saving.", "error", 4000);
     return;
   }
+  if (resolvedAccounts.some(info => (info.account["sub-accounts"] || []).length)) {
+    showStatusMessage(currentLang === "zh"
+      ? "有子账户的主账户不能用于记账，请选择子账户。"
+      : "An account with sub-accounts cannot hold entries. Select a sub-account.", "error", 4000);
+    return;
+  }
+  accountInfos.forEach((info, index) => Object.assign(info, resolvedAccounts[index]));
 
   if (inputType === "transfer") {
     const fromAcc = ws.transfer.fromAccountInfo.account.id;
@@ -5139,6 +5143,9 @@ async function showPage(name, title = latestTitle, options = {}) {
   document.getElementById("save-btn-headerbar").style.display = "none";
   document.getElementById("search-btn-headerbar").style.display = "none";
   document.getElementById("manage-btn-headerbar").style.display = "none";
+  document.getElementById("accounts-settings-btn").style.display = "none";
+  document.getElementById("accounts-settings-menu").hidden = true;
+  document.getElementById("accounts-settings-btn").setAttribute("aria-expanded", "false");
   document.getElementById("delete-btn-headerbar").style.display = "none";
   document.getElementById("add-btn-headerbar").style.display = "none";
   document.getElementById("transaction-nav").style.display = "none";
@@ -5413,16 +5420,41 @@ async function showPage(name, title = latestTitle, options = {}) {
     renderRewardsHubCreditCards();
 
   } else if (latestPage === "accounts") {
+    accountManagementActive = false;
     loadAccounts(options.activeRepoId);
 
-    const addBtn = document.getElementById("add-btn-headerbar");
-    addBtn.style.display = "block";
-
-    addBtn.onclick = () => {
-      showPage("account-add", currentLang === "en" ? "Add Account" : "新增账户", {
-        activeRepoId: options.activeRepoId,
-        mode: "main"
-      });
+    const settingsBtn = document.getElementById("accounts-settings-btn");
+    const menu = document.getElementById("accounts-settings-menu");
+    const sortAction = document.getElementById("accounts-sort-action");
+    const addAction = document.getElementById("accounts-add-action");
+    settingsBtn.style.display = "block";
+    settingsBtn.onclick = () => {
+      menu.hidden = !menu.hidden;
+      settingsBtn.setAttribute("aria-expanded", String(!menu.hidden));
+    };
+    sortAction.textContent = currentLang === "zh" ? "排序账户" : "Sort accounts";
+    addAction.textContent = currentLang === "zh" ? "新增账户" : "Add account";
+    sortAction.onclick = () => {
+      if (accountManagementBusy) {
+        showStatusMessage(currentLang === "zh" ? "正在保存账户更改，请稍候。" : "Saving account changes. Please wait.", "error");
+        return;
+      }
+      accountManagementActive = !accountManagementActive;
+      sortAction.textContent = accountManagementActive
+        ? (currentLang === "zh" ? "完成排序" : "Finish sorting")
+        : (currentLang === "zh" ? "排序账户" : "Sort accounts");
+      menu.hidden = true;
+      settingsBtn.setAttribute("aria-expanded", "false");
+      loadAccounts(options.activeRepoId);
+    };
+    addAction.onclick = () => {
+      if (accountManagementBusy) {
+        showStatusMessage(currentLang === "zh" ? "正在保存账户更改，请稍候。" : "Saving account changes. Please wait.", "error");
+        return;
+      }
+      menu.hidden = true;
+      settingsBtn.setAttribute("aria-expanded", "false");
+      showPage("account-add", currentLang === "zh" ? "新增账户" : "Add Account", { activeRepoId: options.activeRepoId, mode: "main" });
     };
 
   } else if (latestPage === "account-detail") {
@@ -6144,6 +6176,224 @@ function getAccountMatches(repoId) {
   return matches;
 }
 
+function assertAccountCanHaveChildren(repoId, account) {
+  const entries = localLedgerDataMap?.[repoId];
+  if (!entries || !account?.id || findAccountById(repoId, account.id)?.account !== account) {
+    throw new Error(currentLang === "zh" ? "无法确认账户或账本数据，请先同步后重试。" : "Cannot verify the account or ledger. Sync and try again.");
+  }
+  for (const entry of Object.values(entries)) {
+    const fields = getTransactionAccountFields(entry);
+    if (!fields.length) {
+      throw new Error(currentLang === "zh" ? "存在无法识别的账单，无法确认账户归属。" : "An unrecognized entry prevents account verification.");
+    }
+    for (const [nameField, currencyField, idField] of fields) {
+      if (entry[idField] === account.id ||
+          (!entry[idField] && entry[nameField] === account.name && entry[currencyField] === account.currency)) {
+        throw new Error(currentLang === "zh" ? "该主账户有直属账单，不能添加子账户。" : "This primary account has direct entries and cannot have sub-accounts.");
+      }
+      if (!entry[idField] && (!entry[nameField] || !entry[currencyField])) {
+        throw new Error(currentLang === "zh" ? "部分账单的账户无法确定，请先检查账单。" : "Some entry accounts cannot be identified. Check the entries first.");
+      }
+    }
+  }
+}
+
+function assertAccountCanMove(repoId, account) {
+  if (!account?.id || findAccountById(repoId, account.id)?.account !== account) {
+    throw new Error(currentLang === "zh" ? "无法唯一确定要移动的账户。" : "The account to move cannot be uniquely identified.");
+  }
+  if ((account["sub-accounts"] || []).length) {
+    throw new Error(currentLang === "zh" ? "已有子账户的主账户不能移入其他账户。" : "An account with sub-accounts cannot be moved into another account.");
+  }
+  if (getAccountMatches(repoId).some(match =>
+    match.status === "unresolved" && match.candidates.some(candidate => candidate.id === account.id))) {
+    throw new Error(currentLang === "zh" ? "该账户有归属不明确的账单，请先检查账单。" : "Some entries for this account are ambiguous. Check them first.");
+  }
+}
+
+async function changeAccountOrder(repoId, type, sourceId, targetId, position) {
+  if (accountManagementBusy || sourceId === targetId) return;
+  const zh = currentLang === "zh";
+  accountManagementBusy = true;
+  try {
+    const accounts = settingsMap[repoId]?.accounts[type];
+    const source = accounts?.find(account => account.id === sourceId);
+    const target = accounts?.find(account => account.id === targetId);
+    if (!source || !target) throw new Error(zh ? "账户已更改，请刷新后重试。" : "Accounts have changed. Refresh and try again.");
+
+    if (position === "inside") {
+      assertAccountCanMove(repoId, source);
+      assertAccountCanHaveChildren(repoId, target);
+      const warning = type === "creditCards"
+        ? (zh ? "\n原信用卡的账单日、还款日、信用额度、额度提醒、时区及已还清记录将被丢弃，改用目标主账户设置。" : "\nThe original card's statement date, due date, credit limit, credit alert, time zone and paid records will be discarded in favor of the target account's settings.")
+        : "";
+      if (!confirm(zh
+        ? `将“${source.name}”移入“${target.name}”作为子账户？名称、货币、图标、备注及原有账单会保留。${warning}`
+        : `Move "${source.name}" into "${target.name}" as a sub-account? Its name, currency, icon, notes and entries will be retained.${warning}`)) return;
+      assertAccountCanMove(repoId, source);
+      assertAccountCanHaveChildren(repoId, target);
+      accounts.splice(accounts.indexOf(source), 1);
+      delete source["sub-accounts"];
+      if (type === "creditCards") {
+        for (const field of ["statementDate", "dueDate", "creditLimit", "creditAlertThreshold", "timeZoneOffset", "paidStatus"]) delete source[field];
+      }
+      if (!target["sub-accounts"]) target["sub-accounts"] = [];
+      target["sub-accounts"].push(source);
+      for (const [defaults, defaultType, defaultName, defaultIcon] of accountDefaultFields(settingsMap[repoId])) {
+        if (defaults[defaultType] === type && defaults[defaultName] === target.name &&
+            !findSelectedAccount(repoId, type, target.name, false)) {
+          defaults[defaultName] = source.name;
+          defaults[defaultIcon] = source.icon || "";
+        }
+      }
+    } else {
+      accounts.splice(accounts.indexOf(source), 1);
+      const targetIndex = accounts.indexOf(target);
+      accounts.splice(targetIndex + (position === "after" ? 1 : 0), 0, source);
+    }
+
+    const expectedOrder = accounts.map(account => account.id);
+    settingsMap[repoId].updatedAt = Math.max(Date.now(), (settingsMap[repoId].updatedAt || 0) + 1);
+    await saveLocalJsonData("ledger-settings.json", settingsMap);
+    await smartSync(selectedRepos, token, { push: true, syncLedgerData: true, repoId });
+    const synced = settingsMap[repoId]?.accounts[type] || [];
+    if (JSON.stringify(synced.map(account => account.id)) !== JSON.stringify(expectedOrder) ||
+        (position === "inside" && !synced.find(account => account.id === targetId)?.["sub-accounts"]?.some(account => account.id === sourceId))) {
+      throw new Error(zh ? "同步覆盖了账户更改，请检查同步状态。" : "Sync overwrote the account change. Check sync status.");
+    }
+    if (position === "inside") {
+      assertAccountCanHaveChildren(repoId, synced.find(account => account.id === targetId));
+    }
+    showStatusMessage(zh ? "账户已更新" : "Accounts updated", "success");
+  } catch (error) {
+    console.error("Failed to update account order or hierarchy", error);
+    showStatusMessage(error.message || (zh ? "账户更新失败，请检查同步状态。" : "Account update failed. Check sync status."), "error", 8000);
+  } finally {
+    accountManagementBusy = false;
+    if (accountManagementActive && latestPage === "accounts" &&
+        document.getElementById("accounts-container").dataset.activeRepoId === String(repoId)) {
+      loadAccounts(repoId);
+    }
+  }
+}
+
+function enableAccountCardSorting(card, list, repoId, type, accountId) {
+  let drag = null;
+  let scrollFrame = 0;
+  const clearTargets = () => list.querySelectorAll(".drop-inside")
+    .forEach(element => element.classList.remove("drop-inside"));
+  const restoreOrder = () => list.insertBefore(card, drag.originalNext);
+  const updateTarget = (x, y) => {
+    const target = document.elementFromPoint(x, y)?.closest(".account-card");
+    if (target === card && drag.target && drag.position !== "inside") return;
+    clearTargets();
+    drag.target = target && target.parentElement === list && target !== card ? target : null;
+    if (!drag.target) {
+      restoreOrder();
+      drag.preview.classList.remove("is-nesting");
+      return;
+    }
+    const box = target.getBoundingClientRect();
+    const horizontal = (x - box.left) / box.width;
+    const vertical = (y - box.top) / box.height;
+    drag.position = horizontal < 0.2 || vertical < 0.25 ? "before"
+      : horizontal > 0.8 || vertical > 0.75 ? "after" : "inside";
+    drag.preview.classList.toggle("is-nesting", drag.position === "inside");
+    if (drag.position === "inside") {
+      restoreOrder();
+      target.classList.add("drop-inside");
+    } else {
+      list.insertBefore(card, drag.position === "before" ? target : target.nextElementSibling);
+    }
+  };
+  const autoScroll = () => {
+    scrollFrame = 0;
+    if (!drag?.moved) return;
+    const scroll = list.closest(".scroll");
+    if (!scroll) return;
+    const box = scroll.getBoundingClientRect();
+    const direction = drag.y < box.top + 40 ? -1 : drag.y > box.bottom - 40 ? 1 : 0;
+    if (!direction) return;
+    const previous = scroll.scrollTop;
+    scroll.scrollTop += direction * 12;
+    if (scroll.scrollTop !== previous) {
+      updateTarget(drag.x, drag.y);
+      scrollFrame = requestAnimationFrame(autoScroll);
+    }
+  };
+  const finish = event => {
+    if (!drag || drag.id !== event.pointerId) return;
+    const { moved, target, position, preview } = drag;
+    if (scrollFrame) cancelAnimationFrame(scrollFrame);
+    scrollFrame = 0;
+    preview?.remove();
+    card.classList.remove("dragging");
+    clearTargets();
+    const shouldCommit = event.type === "pointerup" && moved && target;
+    if (!shouldCommit || position === "inside") restoreOrder();
+    drag = null;
+    if (list.hasPointerCapture(event.pointerId)) list.releasePointerCapture(event.pointerId);
+    if (shouldCommit) {
+      changeAccountOrder(repoId, type, accountId, target.dataset.accountId, position);
+    }
+  };
+  card.addEventListener("pointerdown", event => {
+    if (accountManagementBusy || !event.isPrimary || (event.pointerType === "mouse" && event.button !== 0)) return;
+    event.preventDefault();
+    const box = card.getBoundingClientRect();
+    drag = { id: event.pointerId, startX: event.clientX, startY: event.clientY, x: event.clientX, y: event.clientY,
+      offsetX: event.clientX - box.left, offsetY: event.clientY - box.top, originalNext: card.nextElementSibling,
+      moved: false, target: null, position: null, preview: null };
+    list.setPointerCapture(event.pointerId);
+  });
+  list.addEventListener("pointermove", event => {
+    if (!drag || drag.id !== event.pointerId) return;
+    if (!drag.moved && Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < 8) return;
+    if (!drag.moved) {
+      drag.moved = true;
+      const box = card.getBoundingClientRect();
+      drag.preview = card.cloneNode(true);
+      drag.preview.classList.add("account-drag-preview");
+      drag.preview.querySelector(".account-card-actions")?.remove();
+      drag.preview.setAttribute("aria-hidden", "true");
+      drag.preview.inert = true;
+      drag.preview.style.width = `${box.width}px`;
+      drag.preview.style.height = `${box.height}px`;
+      drag.preview.style.transformOrigin = `${drag.offsetX}px ${drag.offsetY}px`;
+      document.getElementById("accounts-page").appendChild(drag.preview);
+      card.classList.add("dragging");
+    }
+    drag.x = event.clientX;
+    drag.y = event.clientY;
+    const pageBox = document.getElementById("accounts-page").getBoundingClientRect();
+    drag.preview.style.left = `${drag.x - drag.offsetX - pageBox.left}px`;
+    drag.preview.style.top = `${drag.y - drag.offsetY - pageBox.top}px`;
+    updateTarget(drag.x, drag.y);
+    if (!scrollFrame) scrollFrame = requestAnimationFrame(autoScroll);
+  });
+  list.addEventListener("pointerup", finish);
+  list.addEventListener("pointercancel", finish);
+  list.addEventListener("lostpointercapture", finish);
+}
+
+document.addEventListener("click", event => {
+  const menu = document.getElementById("accounts-settings-menu");
+  const button = document.getElementById("accounts-settings-btn");
+  if (!menu.hidden && !menu.contains(event.target) && !button.contains(event.target)) {
+    menu.hidden = true;
+    button.setAttribute("aria-expanded", "false");
+  }
+});
+document.addEventListener("keydown", event => {
+  const menu = document.getElementById("accounts-settings-menu");
+  if (event.key === "Escape" && !menu.hidden) {
+    menu.hidden = true;
+    const button = document.getElementById("accounts-settings-btn");
+    button.setAttribute("aria-expanded", "false");
+    button.focus();
+  }
+});
+
 function getAccountActivity(repoId, account, tabKey = "all", { includeFuture = false } = {}) {
   const children = account["sub-accounts"] || [];
   const allAccounts = children.length ? children : [account];
@@ -6277,12 +6527,29 @@ function readAccountAmount(input) {
 function loadAccounts(repoId) {
   const target = document.getElementById("accounts-container");
   target.innerHTML = "";
+  target.dataset.activeRepoId = repoId;
 
   const repoSettings = settingsMap[repoId];
   if (!repoSettings || !repoSettings.accounts) return;
 
   const accounts = repoSettings.accounts;
   const currency = baseCurrency;
+  if (accountManagementActive) {
+    const toolbar = document.createElement("div");
+    toolbar.className = "account-sort-toolbar";
+    const done = document.createElement("button");
+    done.type = "button";
+    done.className = "secondary";
+    done.textContent = currentLang === "zh" ? "完成排序" : "Finish sorting";
+    done.onclick = () => document.getElementById("accounts-sort-action").click();
+    const hint = document.createElement("p");
+    hint.className = "account-management-hint";
+    hint.textContent = currentLang === "zh"
+      ? "拖动账户卡片：放在边缘排序，放在中间移入。只能在同一类别内操作。"
+      : "Drag cards to an edge to reorder, or to the center to move inside. Only accounts in the same category can be moved.";
+    toolbar.append(hint, done);
+    target.appendChild(toolbar);
+  }
   const summary = document.createElement("div");
   summary.className = "accounts-total";
   const zh = currentLang === "zh";
@@ -6346,6 +6613,7 @@ function loadAccounts(repoId) {
     cards.className = "account-type-cards";
     list.forEach(acc => {
       const row = createAccountRow(repoId, type, acc.id);
+      if (accountManagementActive) enableAccountCardSorting(row, cards, repoId, type, acc.id);
       cards.appendChild(row);
     });
     group.appendChild(cards);
@@ -6471,13 +6739,16 @@ function createAccountRow(repoId, type, accountId) {
 
   const card = document.createElement("div");
   card.className = "account-card";
+  card.dataset.accountId = accountId;
+  card.classList.toggle("sorting", accountManagementActive);
   const row = document.createElement("div");
   row.className = "account-row";
-  row.setAttribute("role", "button");
-  row.tabIndex = 0;
+  row.setAttribute("role", accountManagementActive ? "group" : "button");
+  if (accountManagementActive) row.setAttribute("aria-label", currentLang === "zh" ? `排序 ${acc.name}` : `Sort ${acc.name}`);
+  if (!accountManagementActive) row.tabIndex = 0;
 
   row.addEventListener("keydown", event => {
-    if (event.target === row && (event.key === "Enter" || event.key === " ")) {
+    if (!accountManagementActive && event.target === row && (event.key === "Enter" || event.key === " ")) {
       event.preventDefault();
       row.click();
     }
@@ -6501,7 +6772,7 @@ function createAccountRow(repoId, type, accountId) {
     actions.inert = !visible;
   };
   let deleting = false;
-  attachMobileGesture(card, {
+  if (!accountManagementActive) attachMobileGesture(card, {
     enableClick: true,
     dragMode: "immediate",
     dragDirection: "horizontal",
@@ -6605,12 +6876,14 @@ function createAccountRow(repoId, type, accountId) {
   row.innerHTML = `
     <div class="account-header">
       <span class="account-icon">${acc.icon ?? ""}</span>
-      <div class="account-title">
-        <span class="account-name"></span>
-        ${hasSubs ? `<span class="subaccount-badge" aria-label="${currentLang === "zh" ? `${subs.length} 个子账户` : `${subs.length} sub-accounts`}">${subs.length}</span>` : ""}
-        ${dueWarning}
+      <div class="account-header-content">
+        <div class="account-title">
+          <span class="account-name"></span>
+          ${hasSubs ? `<span class="subaccount-badge" aria-label="${currentLang === "zh" ? `${subs.length} 个子账户` : `${subs.length} sub-accounts`}">${subs.length}</span>` : ""}
+          ${dueWarning}
+        </div>
+        <div class="account-sum"></div>
       </div>
-      <div class="account-sum"></div>
     </div>
     <div class="account-notes"></div>
   `;
@@ -7987,6 +8260,12 @@ function renderAccountEditPage(repoId, accountType, accountId) {
   });
   const initialDraft = getDraftState();
   addSubButton.addEventListener("click", () => {
+    try {
+      assertAccountCanHaveChildren(repoId, account);
+    } catch (error) {
+      showStatusMessage(error.message, "error", 8000);
+      return;
+    }
     if (getDraftState() !== initialDraft && !confirm(currentLang === "zh"
       ? "尚未保存的账户修改将丢失。确定继续新增子账户吗？"
       : "Unsaved account changes will be lost. Continue adding a sub-account?")) return;
@@ -8534,7 +8813,13 @@ async function saveAccountAdd({ activeRepoId, mode, accountType, accountId }) {
   if (mode === "sub") {
     const account = settingsMap[activeRepoId].accounts[accountType]
       .find(a => a.id === accountId);
-
+    try {
+      assertAccountCanHaveChildren(activeRepoId, account);
+    } catch (error) {
+      showStatusMessage(error.message, "error", 8000);
+      return;
+    }
+    if (!account["sub-accounts"]) account["sub-accounts"] = [];
     account["sub-accounts"].push(base);
   }
   repairAccountDefaults(activeRepoId);
@@ -8542,9 +8827,22 @@ async function saveAccountAdd({ activeRepoId, mode, accountType, accountId }) {
   // -----------------------------
   // 6. Persist + Sync
   // -----------------------------
-  settingsMap[activeRepoId].updatedAt = Date.now();
+  settingsMap[activeRepoId].updatedAt = Math.max(Date.now(), (settingsMap[activeRepoId].updatedAt || 0) + 1);
   await saveLocalJsonData("ledger-settings.json", settingsMap);
   await smartSync(selectedRepos, token, { push: true, syncLedgerData: true, repoId: activeRepoId });
+  if (mode === "sub") {
+    const parent = settingsMap[activeRepoId]?.accounts[accountType]?.find(account => account.id === accountId);
+    if (!parent?.["sub-accounts"]?.some(sub => sub.id === base.id)) {
+      showStatusMessage(currentLang === "zh" ? "同步覆盖了新增子账户，请检查同步状态。" : "Sync overwrote the new sub-account. Check sync status.", "error", 8000);
+      return;
+    }
+    try {
+      assertAccountCanHaveChildren(activeRepoId, parent);
+    } catch (error) {
+      showStatusMessage(error.message, "error", 8000);
+      return;
+    }
+  }
 
   goBack();
 }
@@ -10096,6 +10394,9 @@ async function setLanguage(lang, sync = true) {
   const manageAccountBtn = document.getElementById("manage-btn-headerbar");
   manageAccountBtn.setAttribute("aria-label", t.manageAccount);
   manageAccountBtn.title = t.manageAccount;
+  const accountsSettingsBtn = document.getElementById("accounts-settings-btn");
+  accountsSettingsBtn.setAttribute("aria-label", currentLang === "zh" ? "账户设置" : "Account settings");
+  accountsSettingsBtn.title = currentLang === "zh" ? "账户设置" : "Account settings";
 
   // Home text
   document.getElementById("home-balance").textContent = t.incomeMinusExpense;
@@ -10933,6 +11234,41 @@ function renderOverviewDateRange(element, filters) {
   }
 }
 
+let kanbanLayoutFrame = 0;
+function scheduleKanbanLayout() {
+  if (kanbanLayoutFrame) return;
+  kanbanLayoutFrame = requestAnimationFrame(() => {
+    kanbanLayoutFrame = 0;
+    const list = document.getElementById("home-kanban-list");
+    const contents = [...list.querySelectorAll(".kanban-tile-content")];
+    if (!contents.length || contents.some(content => !content.getBoundingClientRect().width)) return;
+
+    let normalFits = true;
+    let compactFits = true;
+    for (const content of contents) {
+      const date = content.querySelector(".kanban-sub").cloneNode(true);
+      const metrics = content.querySelector(".kanban-tile-metrics").cloneNode(true);
+      date.style.cssText = "position:fixed;left:-10000px;top:0;visibility:hidden;flex:none;width:max-content;min-width:0;max-width:none;white-space:nowrap;font-size:calc(var(--font-size) * 0.9)";
+      metrics.style.cssText = "position:fixed;left:-10000px;top:0;visibility:hidden;flex:none;width:max-content;min-width:0;max-width:none;grid-template-columns:max-content max-content";
+      content.append(date, metrics);
+      const width = content.getBoundingClientRect().width;
+      const gap = parseFloat(getComputedStyle(content).columnGap);
+      const metricsWidth = metrics.getBoundingClientRect().width;
+      normalFits &&= date.getBoundingClientRect().width + gap + metricsWidth <= width;
+      date.style.fontSize = "calc(var(--font-size) * 0.8)";
+      compactFits &&= date.getBoundingClientRect().width + gap + metricsWidth <= width;
+      date.remove();
+      metrics.remove();
+    }
+    list.classList.toggle("overview-compact-dates", !normalFits && compactFits);
+    list.classList.toggle("overview-wrapped", !compactFits);
+  });
+}
+
+const kanbanLayoutObserver = new ResizeObserver(scheduleKanbanLayout);
+document.fonts.ready.then(scheduleKanbanLayout);
+document.fonts.addEventListener("loadingdone", scheduleKanbanLayout);
+
 async function updateKanbanRow(title, kanbanIndex, filters) {
   const t = translations[currentLang];
 
@@ -11010,23 +11346,29 @@ async function updateKanbanRow(title, kanbanIndex, filters) {
     item !== row && kanbanOrder.indexOf(Number(item.dataset.kanbanIndex)) > order);
   list.insertBefore(row, next || null);
 
+  row.querySelectorAll(".kanban-tile-content, .kanban-sub, .kanban-tile-metrics")
+    .forEach(element => kanbanLayoutObserver.unobserve(element));
   row.innerHTML = `
-    <div class="kanban-tile-heading">
-      <div class="kanban-title">${displayTitle}</div>
+    <div class="kanban-title">${displayTitle}</div>
+    <div class="kanban-tile-content">
       <div class="kanban-sub"></div>
-    </div>
-    <div class="kanban-tile-metrics">
-      <div class="kanban-income"><span>${t.income}</span><strong>${formattedIncome}</strong></div>
-      <div class="kanban-expense"><span>${t.expense}</span><strong>${formattedExpense}</strong></div>
+      <div class="kanban-tile-metrics">
+        <div class="kanban-income"><span>${t.income}</span><strong>${formattedIncome}</strong></div>
+        <div class="kanban-expense"><span>${t.expense}</span><strong>${formattedExpense}</strong></div>
+      </div>
     </div>
   `;
   if (unavailable) {
     const notice = document.createElement("div");
     notice.className = "kanban-conversion-warning";
     notice.textContent = warning;
-    row.appendChild(notice);
+    row.insertBefore(notice, row.querySelector(".kanban-tile-content"));
   }
   renderOverviewDateRange(row.querySelector(".kanban-sub"), filters);
+  row.querySelectorAll(".kanban-tile-content, .kanban-sub, .kanban-tile-metrics")
+    .forEach(element => kanbanLayoutObserver.observe(element));
+  kanbanLayoutObserver.observe(list);
+  scheduleKanbanLayout();
   row.setAttribute("role", "button");
   row.title = warning;
   row.tabIndex = 0;
