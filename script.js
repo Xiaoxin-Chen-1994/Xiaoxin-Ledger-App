@@ -249,6 +249,9 @@ const translations = {
     pinEntryAction: "Pin entry",
     savedSuccess: "Save success!",
     loyaltyPrograms: "Loyalty Programs",
+    loyaltySort: "Sort",
+    loyaltySortCustom: "Custom",
+    loyaltySortExpiry: "Expiry date",
     personalSettingsTitle: "Personal Settings",
     openPersonalSettings: "Open Personal Settings",
     timestampNotes: "The timestamps below indicate the most recent edit times of data retrieved during your last online session. Please note that, if you are offline, these timestamps do not reflect edits made on this device, nor do they represent the latest edits on the server.",
@@ -266,8 +269,8 @@ const translations = {
     noPrimaryCategories: "No primary categories yet.",
     noSecondaryCategories: "No secondary categories yet.",
     cancel: "Cancel",
-    reorderInstructions: `
-      <p>Drag with a mouse or long-press to reorder. Drop on the center of a primary category to move an eligible category inside it. Use the checkboxes to select items for deletion.</p>
+    labelDeletionInstructions: `
+      <p>Use the checkboxes to select items for deletion.</p>
       <p><strong>Please note:</strong> deleting a label will <strong>permanently remove all associated transactions</strong>. Deleting a <strong>primary category</strong> will also <strong>permanently remove all of its secondary categories and their associated transactions</strong>.</p>`,
     myHouseholdsTitle: "My Households",
     manageHousehold: "Invite or remove users",
@@ -407,6 +410,9 @@ const translations = {
     saveAction: "保存",
     savedSuccess: "保存成功!",
     loyaltyPrograms: "会员计划",
+    loyaltySort: "排序",
+    loyaltySortCustom: "自定义",
+    loyaltySortExpiry: "到期日",
     personalSettingsTitle: "个人偏好",
     openPersonalSettings: "打开个人偏好",
     timestampNotes: "以下时间戳表示上次联网时获取的数据的最新编辑时间。请注意，如果您正处于离线状态，这些时间戳既不代表本设备上的最新编辑时间，也不代表服务器端的最新编辑时间。",
@@ -424,8 +430,8 @@ const translations = {
     noPrimaryCategories: "暂无一级分类",
     noSecondaryCategories: "暂无二级分类",
     cancel: "取消",
-    reorderInstructions: `
-      <p>使用鼠标拖动或长按排序；放在一级分类中间可将符合条件的分类移入。使用左侧复选框可一次选择多个项目进行删除。</p>
+    labelDeletionInstructions: `
+      <p>使用左侧复选框可一次选择多个项目进行删除。</p>
       <p><strong>请注意：</strong> 删除标签将<strong>永久删除其关联的所有交易</strong>。删除<strong>一级分类</strong>时，其下所有<strong>二级分类</strong>及其关联的交易也会被<strong>永久删除</strong>。</p>`,
     myHouseholdsTitle: "我的家庭",
     manageHousehold: "邀请或移除用户",
@@ -4811,7 +4817,7 @@ function populateHouseholdDropdown(userDoc, householdDocs) {
     select.value = userDoc.households[0];
     document.getElementById("household-select-section").style.display = "none";
   } else {
-    document.getElementById("household-select-section").style.display = "flex";
+    document.getElementById("household-select-section").style.display = "";
   }
 }
 
@@ -4822,6 +4828,7 @@ function attachMobileGesture(el, {
   dragDirection = "none", // direction must be specified for an "immediate" dragMode
   canDrag = null,
   longPressTime = 300,
+  startOnMoveAfterLongPress = false,
   enableLongPressDelete = false,
   mouseDrag = false,
   passThroughClick = false,
@@ -4842,12 +4849,15 @@ function attachMobileGesture(el, {
   let didMove = false;
 
   let longPressTimer = null;
+  let waitingForLongPressDrag = false;
 
   let tapHandled = false;
 
   el.addEventListener("touchstart", e => {
+    waitingForLongPressDrag = false;
     if (allowNativeControls && e.target.closest("summary, select, input, textarea, label, [contenteditable], .account-entries-grouping")) return;
     if (dragMode === "longpress" && canDrag && !canDrag(e, el)) return;
+    waitingForLongPressDrag = startOnMoveAfterLongPress;
     const t = e.touches[0];
     startX = t.clientX;
     startY = t.clientY;
@@ -4867,7 +4877,7 @@ function attachMobileGesture(el, {
           return;
         }
 
-        if (dragMode === "longpress") {
+        if (dragMode === "longpress" && !startOnMoveAfterLongPress) {
           isDragging = true;
           onDragStart?.(e, el, startX, startY);
         }
@@ -4886,6 +4896,11 @@ function attachMobileGesture(el, {
     if (dx > 10 || dy > 10) {
       didMove = true;
       clearTimeout(longPressTimer);
+    }
+
+    if (dragMode === "longpress" && waitingForLongPressDrag && didLongPress && didMove && !isDragging) {
+      isDragging = true;
+      onDragStart?.(e, el, startX, startY);
     }
     
     let allowDrag = false;
@@ -4925,6 +4940,7 @@ function attachMobileGesture(el, {
   }, { passive: false });
 
   el.addEventListener("touchend", e => {
+    waitingForLongPressDrag = false;
     if (allowNativeControls && e.target.closest("summary, select, input, textarea, label, [contenteditable], .account-entries-grouping")) return;
     clearTimeout(longPressTimer);
     if (dragMode === "immediate" && el.classList.contains("card-sort-source")) {
@@ -4964,6 +4980,7 @@ function attachMobileGesture(el, {
 
   el.addEventListener("touchcancel", e => {
     clearTimeout(longPressTimer);
+    waitingForLongPressDrag = false;
     if (isDragging && mouseDrag) onDragEnd?.(e, el);
     isDragging = false;
     didLongPress = false;
@@ -5045,7 +5062,8 @@ let cardSortActive = false;
 function attachCardSorting(card, {
   list, selector, onDrop, onClick, canStart, allowInside = false,
   getUnit = item => [item], getPlacement = null, getHighlight = null,
-  shrinkInside = true, previewInside = true, dragClass = null
+  shrinkInside = true, previewInside = true, dragClass = null,
+  longPressTime = 300, startOnMoveAfterLongPress = false
 }) {
   let preview = null;
   let previewStyles = null;
@@ -5135,6 +5153,8 @@ function attachCardSorting(card, {
   };
   attachMobileGesture(card, {
     dragMode: "longpress",
+    longPressTime,
+    startOnMoveAfterLongPress,
     mouseDrag: true,
     enableClick: !!onClick,
     passThroughClick: !onClick,
@@ -6027,18 +6047,19 @@ async function showPage(name, title = latestTitle, options = {}) {
         <div class="section-actions">
           <button class="section-manage-btn" onclick="toggleAddLoyaltyForm()">添加</button>
           
-          <button class="section-manage-btn" id="lp-sort-btn" onclick="showSortOptions()">排序</button>
-          <div id="lp-sort-popup" class="lp-sort-popup">
-            <div class="lp-sort-option" onclick="setLoyaltySortMode('custom')">自定义排序</div>
-            <div class="lp-sort-option" onclick="setLoyaltySortMode('az')">A-Z</div>
-            <div class="lp-sort-option" onclick="setLoyaltySortMode('expiry')">到期日</div>
+          <div class="lp-sort-control">
+            <button class="section-manage-btn" id="lp-sort-btn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="lp-sort-popup" onclick="showSortOptions()"></button>
+            <div id="lp-sort-popup" class="lp-sort-popup" role="menu">
+              <button class="lp-sort-option" type="button" role="menuitemradio" data-sort-mode="custom" onclick="setLoyaltySortMode('custom')">${t.loyaltySortCustom}</button>
+              <button class="lp-sort-option" type="button" role="menuitemradio" data-sort-mode="az" onclick="setLoyaltySortMode('az')">A-Z</button>
+              <button class="lp-sort-option" type="button" role="menuitemradio" data-sort-mode="expiry" onclick="setLoyaltySortMode('expiry')">${t.loyaltySortExpiry}</button>
+            </div>
           </div>
 
           <button id="loyalty-toggle-all-btn" class="section-manage-btn" onclick="toggleAllRewards(this, 'loyalty')">显示全部</button>
         </div>
       </div>
 
-      <p id="lp-sort-hint" class="card-sort-hint"></p>
       <div id="rewards-hub-loyaltyprograms"></div>
 
       <!-- Inline add form (initially hidden) -->
@@ -6065,7 +6086,6 @@ async function showPage(name, title = latestTitle, options = {}) {
         </div>
       </div>
 
-      <p class="card-sort-hint">${currentLang === "zh" ? "鼠标拖动或长按排序，仅可在同一账本内排序。" : "Drag with a mouse or long-press to sort within the same ledger."}</p>
       <div id="rewards-hub-creditcards"></div>
     `;
     scroll.appendChild(creditSection);
@@ -7083,12 +7103,7 @@ function loadAccounts(repoId) {
 
   const accounts = repoSettings.accounts;
   const currency = baseCurrency;
-  const hint = document.createElement("p");
-  hint.className = "card-sort-hint";
-  hint.textContent = currentLang === "zh"
-    ? "鼠标拖动或长按卡片：放在边缘排序，放在中间移入同类别账户。"
-    : "Drag with a mouse or long-press a card: drop on an edge to reorder or in the center to move inside an account of the same type.";
-  target.appendChild(hint);
+
   const summary = document.createElement("div");
   summary.className = "accounts-total";
   const zh = currentLang === "zh";
@@ -7404,7 +7419,7 @@ function createAccountRow(repoId, type, accountId) {
         } else {
           // Due soon with redness
           redness = Math.max(0, Math.min((15 - diffDays) / 15, 1));
-          const bg = `color-mix(in srgb, var(--red) ${redness * 100}%, var(--bg))`;
+          const bg = `color-mix(in srgb, var(--red) ${redness * 100}%, var(--card))`;
 
           const text = currentLang === "zh"
             ? `${diffDays} 天后到期`
@@ -9496,16 +9511,6 @@ async function loadLabels(activeRepoId, task, type, title) {
   block.classList.add("repo-block");
 
   let primaryCategories = repoSettings[type];
-  if (task === "manage-labels" && primaryCategories?.length) {
-    const hint = document.createElement("p");
-    hint.className = "card-sort-hint";
-    const hierarchical = ["expense-categories", "income-categories"].includes(type);
-    hint.textContent = currentLang === "zh"
-      ? `鼠标拖动或长按排序。${hierarchical ? "二级分类或不含二级分类的一级分类可移入其他一级分类。" : ""}左滑或右键显示编辑和删除。`
-      : `Drag with a mouse or long-press to sort. ${hierarchical ? "A secondary category or a primary category without secondaries can be moved inside another primary category. " : ""}Swipe left or right-click to edit or delete.`;
-    block.appendChild(hint);
-  }
-
   if (!primaryCategories || primaryCategories.length === 0) {
     const emptyMsg = document.createElement("button");
     emptyMsg.classList.add("primary-category");
@@ -9518,7 +9523,7 @@ async function loadLabels(activeRepoId, task, type, title) {
       const notes = document.createElement("div");
       notes.style.color = "var(--muted)";
       notes.style.fontStyle = "italic";
-      notes.innerHTML = t.reorderInstructions;
+      notes.innerHTML = t.labelDeletionInstructions;
       block.appendChild(notes);
 
       const checkedCountText = document.createElement("div");
@@ -16578,12 +16583,9 @@ function toggleAllRewards(btn, section) {
 }
 window.toggleAllRewards = toggleAllRewards;
 
-async function reorderRewardItems(repoId, type, sourceId, targetId, position, parentId = null) {
+async function reorderLoyaltyPrograms(repoId, sourceId, targetId, position) {
   const zh = currentLang === "zh";
-  const accounts = settingsMap[repoId]?.accounts;
-  const list = parentId
-    ? accounts?.[type]?.find(item => item.id === parentId)?.["sub-accounts"]
-    : accounts?.[type];
+  const list = settingsMap[repoId]?.accounts?.loyaltyPrograms;
   if (!Array.isArray(list)) throw new Error(zh ? "无法读取排序数据。" : "Sort data is unavailable.");
   const sources = list.filter(item => String(item.id) === sourceId);
   const targets = list.filter(item => String(item.id) === targetId);
@@ -16604,20 +16606,10 @@ async function reorderRewardItems(repoId, type, sourceId, targetId, position, pa
     throw error;
   }
   queueSyncChange({ repoId }, `调整顺序：${sources[0].name}`, `Reordered: ${sources[0].name}`);
-  const synced = parentId
-    ? settingsMap[repoId]?.accounts[type]?.find(item => item.id === parentId)?.["sub-accounts"]
-    : settingsMap[repoId]?.accounts[type];
+  const synced = settingsMap[repoId]?.accounts?.loyaltyPrograms;
   if (!synced || JSON.stringify(synced.map(item => item.id)) !== expected) {
     throw new Error(zh ? "同步覆盖了排序，请检查同步状态。" : "Sync overwrote the order. Check sync status.");
   }
-}
-
-function refreshRewardsHubCreditCards() {
-  const container = document.getElementById("rewards-hub-creditcards");
-  const expanded = [...container.querySelectorAll('[id^="cc-"][id$="-details"]')]
-    .filter(element => !element.classList.contains("hidden")).map(element => element.id);
-  renderRewardsHubCreditCards();
-  for (const id of expanded) document.getElementById(id)?.classList.remove("hidden");
 }
 
 function renderRewardsHubCreditCards() {
@@ -16663,7 +16655,7 @@ function renderRewardsHubCreditCards() {
 
           } else {
             redness = Math.max(0, Math.min((15 - diffDays) / 15, 1));
-            const bg = `color-mix(in srgb, var(--red) ${redness * 100}%, var(--bg))`;
+            const bg = `color-mix(in srgb, var(--red) ${redness * 100}%, var(--card))`;
 
             const text = currentLang === "zh"
               ? `${diffDays} 天后到期`
@@ -16686,7 +16678,7 @@ function renderRewardsHubCreditCards() {
       const mainId = `cc-${acc.id}-details`;
 
       container.innerHTML += `
-        <div class="reward-card-item" data-repo="${repoId}" data-account-id="${acc.id}"
+        <div class="reward-card-item"
              onclick="document.getElementById('${mainId}').classList.toggle('hidden')">
           <div class="reward-card-name">${acc.name}</div>
           ${dueWarning}
@@ -16700,52 +16692,23 @@ function renderRewardsHubCreditCards() {
 
       subs.forEach(sub => {
         detailsContainer.innerHTML += `
-          <div class="reward-card-item reward-card-sub" data-repo="${repoId}" data-parent-id="${acc.id}" data-account-id="${sub.id}">
+          <div class="reward-card-item reward-card-sub">
             <div class="reward-card-name">benefits: ${sub.name}</div>
           </div>
         `;
       });
     });
   }
-  container.querySelectorAll(".reward-card-item:not(.reward-card-sub)").forEach(card => {
-    attachCardSorting(card, {
-      list: container,
-      selector: ".reward-card-item:not(.reward-card-sub)",
-      getUnit: item => [item, item.nextElementSibling],
-      canStart: e => !e.target.closest(".due-warning"),
-      onDrop: async (target, position) => {
-        if (target.dataset.repo !== card.dataset.repo) {
-          throw new Error(currentLang === "zh" ? "只能在同一账本内排序。" : "Only items in the same ledger can be reordered.");
-        }
-        await reorderRewardItems(card.dataset.repo, "creditCards", card.dataset.accountId, target.dataset.accountId, position);
-        refreshRewardsHubCreditCards();
-      }
-    });
-  });
-  container.querySelectorAll(".reward-card-sub").forEach(card => {
-    attachCardSorting(card, {
-      list: card.parentElement,
-      selector: ".reward-card-sub",
-      onDrop: async (target, position) => {
-        await reorderRewardItems(card.dataset.repo, "creditCards", card.dataset.accountId, target.dataset.accountId, position, card.dataset.parentId);
-        refreshRewardsHubCreditCards();
-      }
-    });
-  });
 }
 
 async function renderRewardsHubLoyaltyPrograms() {
   const container = document.getElementById("rewards-hub-loyaltyprograms");
   container.innerHTML = "";
   const personalSettings = await loadLocalJsonData("ledger-personal-settings.json", null);
-  const customSort = !personalSettings?.loyaltySortMode || personalSettings.loyaltySortMode === "custom";
-  const hint = document.getElementById("lp-sort-hint");
-  if (hint) {
-    hint.textContent = customSort
-      ? (currentLang === "zh" ? "鼠标拖动或长按排序，仅可在同一账本内排序。" : "Drag with a mouse or long-press to sort within the same ledger.")
-      : (currentLang === "zh" ? "切换至自定义排序后可拖动。" : "Switch to custom sorting to drag items.");
-  }
-
+  const sortMode = ["custom", "az", "expiry"].includes(personalSettings?.loyaltySortMode)
+    ? personalSettings.loyaltySortMode : "custom";
+  updateLoyaltySortControls(sortMode);
+  const customSort = sortMode === "custom";
   for (const repoId in settingsMap) {
     const repo = settingsMap[repoId];
     const programs = await getSortedPrograms(repo);
@@ -16774,7 +16737,7 @@ async function renderRewardsHubLoyaltyPrograms() {
         } else if (diffDays !== null && diffDays <= daysToWarn) {
           // 3 个月内 → 使用 redness 渐变
           const redness = Math.max(0, Math.min((daysToWarn - diffDays) / daysToWarn, 1));
-          const bg = `color-mix(in srgb, var(--red) ${redness * 100}%, var(--bg))`;
+          const bg = `color-mix(in srgb, var(--red) ${redness * 100}%, var(--card))`;
           const textColor = redness > 0.6 ? "white" : "var(--text)";
 
           warningText = `
@@ -16839,12 +16802,14 @@ async function renderRewardsHubLoyaltyPrograms() {
       attachCardSorting(card, {
         list: container,
         selector: ".reward-account-item",
+        longPressTime: 500,
+        startOnMoveAfterLongPress: true,
         canStart: e => !e.target.closest("button, input, textarea, select, .reward-edit-mode, .lp-barcode-wrapper"),
         onDrop: async (target, position) => {
           if (target.dataset.repo !== card.dataset.repo) {
             throw new Error(currentLang === "zh" ? "只能在同一账本内排序。" : "Only items in the same ledger can be reordered.");
           }
-          await reorderRewardItems(card.dataset.repo, "loyaltyPrograms", card.dataset.id, target.dataset.id, position);
+          await reorderLoyaltyPrograms(card.dataset.repo, card.dataset.id, target.dataset.id, position);
           const expanded = [...container.querySelectorAll(".reward-account-item")]
             .filter(item => !item.querySelector(".lp-extra")?.classList.contains("hidden"))
             .map(item => [item.dataset.repo, item.dataset.id]);
@@ -16860,30 +16825,84 @@ async function renderRewardsHubLoyaltyPrograms() {
   }
 }
 
+function updateLoyaltySortControls(sortMode) {
+  const t = translations[currentLang];
+  const labels = { custom: t.loyaltySortCustom, az: "A-Z", expiry: t.loyaltySortExpiry };
+  const button = document.getElementById("lp-sort-btn");
+  if (!button) return;
+  button.textContent = `${t.loyaltySort}: ${labels[sortMode]}`;
+  document.querySelectorAll("#lp-sort-popup .lp-sort-option").forEach(option => {
+    const selected = option.dataset.sortMode === sortMode;
+    option.setAttribute("aria-checked", String(selected));
+    option.classList.toggle("selected", selected);
+  });
+}
+
+function closeLoyaltySortOptions() {
+  const popup = document.getElementById("lp-sort-popup");
+  popup?.classList.remove("show");
+  document.getElementById("lp-sort-btn")?.setAttribute("aria-expanded", "false");
+}
+
 function showSortOptions() {
   const popup = document.getElementById("lp-sort-popup");
   const btn = document.getElementById("lp-sort-btn");
+  if (popup.classList.contains("show")) {
+    closeLoyaltySortOptions();
+    return;
+  }
 
-  const rect = btn.getBoundingClientRect();
-
-  const left = Math.max(8, Math.min(rect.left + rect.width / 2 - popup.offsetWidth / 2, window.innerWidth - popup.offsetWidth - 8));
-  popup.style.left = `${left}px`;
-  popup.style.top = `${rect.bottom + 6}px`;
-
-  popup.classList.toggle("show");
+  popup.classList.remove("opens-up", "align-left");
+  popup.classList.add("show");
+  btn.setAttribute("aria-expanded", "true");
+  const scrollRect = document.getElementById("rewards-hub-scroll").getBoundingClientRect();
+  const buttonRect = btn.getBoundingClientRect();
+  const scale = buttonRect.width / btn.offsetWidth;
+  if (buttonRect.bottom + popup.offsetHeight * scale > scrollRect.bottom &&
+      buttonRect.top - popup.offsetHeight * scale >= scrollRect.top) {
+    popup.classList.add("opens-up");
+  }
+  if (popup.getBoundingClientRect().left < scrollRect.left) popup.classList.add("align-left");
 }
 window.showSortOptions = showSortOptions;
 
+document.addEventListener("click", e => {
+  const control = document.querySelector(".lp-sort-control");
+  if (control && !control.contains(e.target)) closeLoyaltySortOptions();
+});
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape" && document.getElementById("lp-sort-popup")?.classList.contains("show")) {
+    closeLoyaltySortOptions();
+    document.getElementById("lp-sort-btn")?.focus();
+  }
+});
+
 async function setLoyaltySortMode(sortMode) {
-  const personalSettings = await loadLocalJsonData("ledger-personal-settings.json", null);
+  closeLoyaltySortOptions();
+  try {
+    const personalSettings = await loadLocalJsonData("ledger-personal-settings.json", null);
+    if (!personalSettings) throw new Error("Personal settings are unavailable");
+    personalSettings.loyaltySortMode = sortMode;
+    personalSettings.updatedAt = nextSyncTimestamp(personalSettings.updatedAt ?? 0);
 
-  personalSettings.loyaltySortMode = sortMode;
-  personalSettings.updatedAt = nextSyncTimestamp(personalSettings.updatedAt ?? 0);
-
-  await saveLocalJsonData("ledger-personal-settings.json", personalSettings);
-  queueSyncChange({ syncPersonalSettings: true }, "更改会员排序方式", "Changed loyalty sort mode");
-
-  await renderRewardsHubLoyaltyPrograms();
+    await saveLocalJsonData("ledger-personal-settings.json", personalSettings);
+  } catch (error) {
+    console.error("Failed to change loyalty sort mode", error);
+    showStatusMessage(currentLang === "zh" ? "更改会员排序方式失败。" : "Failed to change loyalty sort mode.", "error", 8000);
+    return;
+  }
+  updateLoyaltySortControls(sortMode);
+  try {
+    queueSyncChange({ syncPersonalSettings: true }, "更改会员排序方式", "Changed loyalty sort mode");
+  } catch (error) {
+    console.error("Loyalty sort mode was saved but could not be queued for sync", error);
+  }
+  try {
+    await renderRewardsHubLoyaltyPrograms();
+  } catch (error) {
+    console.error("Failed to render loyalty programs after changing sort mode", error);
+    showStatusMessage(currentLang === "zh" ? "排序方式已保存，但会员计划刷新失败。" : "Sort mode saved, but loyalty programs could not be refreshed.", "error", 8000);
+  }
 }
 window.setLoyaltySortMode = setLoyaltySortMode;
 
