@@ -242,7 +242,7 @@ const translations = {
     transferTo: "To",
     item: "Item",
     unitPrice: "Unit price",
-    totalPrice: "Total price",
+    totalPrice: "Total price orinventory-batch-content Quantity",
     notes: "Notes",
     save: "✔️Save",
     saveAction: "Save",
@@ -404,7 +404,7 @@ const translations = {
     transferTo: "转入",
     item: "条目",
     unitPrice: "单价",
-    totalPrice: "总价",
+    totalPrice: "总价或数量",
     notes: "备注",
     save: "✔️保存",
     saveAction: "保存",
@@ -3547,7 +3547,7 @@ function switchTab(index, mode = 'manual') {
 
   const group = activeTab.querySelector(`#${activeForm} .item-group`);
   // Remove existing rows
-  group.querySelectorAll(".item-row").forEach(r => r.remove());
+  group.querySelectorAll(".item-row, .item-price-characters, .item-suggestions").forEach(r => r.remove());
   // Cache the add button ONCE
   const addBtn = group.querySelector("button[id$='add-item-btn']");
 
@@ -3646,11 +3646,8 @@ document.querySelectorAll(".tag-input-container").forEach(container => {
   const button = container.querySelector("button");
   const suggestionsDiv = container.querySelector(".tag-suggestions");
 
-  // Listen for typing
-  input.addEventListener("input", async (e) => {
-    autoSave();
-
-    const text = e.target.value.trim();
+  function renderSuggestions() {
+    const text = input.value.trim();
     suggestionsDiv.innerHTML = "";
 
     if (text.length === 0) return;
@@ -3670,6 +3667,7 @@ document.querySelectorAll(".tag-input-container").forEach(container => {
         btn.className = "tag-suggestion-btn";
         btn.textContent = tag;
 
+        btn.addEventListener("pointerdown", event => event.preventDefault());
         btn.addEventListener("click", () => {
           if (!Array.isArray(subWorkspace.tags)) {
             subWorkspace.tags = [];
@@ -3686,6 +3684,21 @@ document.querySelectorAll(".tag-input-container").forEach(container => {
         suggestionsDiv.appendChild(btn);
       }
     });
+  }
+
+  input.addEventListener("input", () => {
+    autoSave();
+    if (document.activeElement === input) renderSuggestions();
+  });
+  input.addEventListener("focus", renderSuggestions);
+  input.addEventListener("click", renderSuggestions);
+  input.addEventListener("focusout", event => {
+    if (!suggestionsDiv.contains(event.relatedTarget)) suggestionsDiv.innerHTML = "";
+  });
+  suggestionsDiv.addEventListener("focusout", event => {
+    if (event.relatedTarget !== input && !suggestionsDiv.contains(event.relatedTarget)) {
+      suggestionsDiv.innerHTML = "";
+    }
   });
 
   // Add button handler
@@ -3782,11 +3795,8 @@ document.querySelectorAll(".merchant-input-container").forEach(container => {
   const input = container.querySelector("input");
   const suggestionsDiv = container.querySelector(".merchant-suggestions");
 
-  // Listen for typing
-  input.addEventListener("input", async (e) => {
-    autoSave();
-    
-    const text = e.target.value.trim();
+  function renderSuggestions() {
+    const text = input.value.trim();
     suggestionsDiv.innerHTML = "";
 
     if (text.length === 0) return;
@@ -3806,6 +3816,7 @@ document.querySelectorAll(".merchant-input-container").forEach(container => {
         btn.className = "merchant-suggestion-btn";
         btn.textContent = merchant;
 
+        btn.addEventListener("pointerdown", event => event.preventDefault());
         btn.addEventListener("click", () => {
           input.value = merchant;
           suggestionsDiv.innerHTML = "";
@@ -3815,8 +3826,95 @@ document.querySelectorAll(".merchant-input-container").forEach(container => {
         suggestionsDiv.appendChild(btn);
       }
     });
+  }
+
+  input.addEventListener("input", () => {
+    autoSave();
+    if (document.activeElement === input) renderSuggestions();
+  });
+  input.addEventListener("focus", renderSuggestions);
+  input.addEventListener("click", renderSuggestions);
+  input.addEventListener("focusout", event => {
+    if (!suggestionsDiv.contains(event.relatedTarget)) suggestionsDiv.innerHTML = "";
+  });
+  suggestionsDiv.addEventListener("focusout", event => {
+    if (event.relatedTarget !== input && !suggestionsDiv.contains(event.relatedTarget)) {
+      suggestionsDiv.innerHTML = "";
+    }
   });
 });
+
+function findLedgerItemSuggestions(entries, index, query) {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return [];
+  const names = Object.keys(index).filter(name => name.toLowerCase().includes(needle));
+  const records = [];
+  for (const name of names) {
+    for (const entryId of index[name]) {
+      const entry = entries[entryId];
+      if (!entry || !Array.isArray(entry.items)) continue;
+      entry.items.forEach((item, itemIndex) => {
+        if (String(item?.name ?? "").trim() === name) {
+          records.push({ name: name.toLowerCase(), item, entry, entryId, itemIndex });
+        }
+      });
+    }
+  }
+  records.sort((a, b) => String(b.entry.transactionTime || "").localeCompare(String(a.entry.transactionTime || "")) ||
+    b.entryId.localeCompare(a.entryId) || b.itemIndex - a.itemIndex);
+  const distinctNames = new Set(records.map(record => record.name));
+  if (distinctNames.size === 1) return records.slice(0, 5);
+  const seen = new Set();
+  return records.filter(record => {
+    if (seen.has(record.name)) return false;
+    seen.add(record.name);
+    return true;
+  }).slice(0, 5);
+}
+
+function renderItemSuggestions(row, nameInput, unitInput, priceInput) {
+  const existing = row.nextElementSibling;
+  if (existing?.classList.contains("item-suggestions")) existing.remove();
+  if (!nameInput.value.trim()) return;
+  const ws = getRenderedTransactionWorkspace();
+  const repoId = ws[ws.inputType]?.repoId;
+  const entries = localLedgerDataMap?.[repoId];
+  const settings = settingsMap?.[repoId];
+  if (!entries || !settings) {
+    showStatusMessage(currentLang === "zh" ? "无法读取账本条目建议。" : "Cannot read ledger item suggestions.", "error");
+    return;
+  }
+  const matches = findLedgerItemSuggestions(entries, settings.items ?? {}, nameInput.value);
+  if (!matches.length) return;
+  const suggestions = document.createElement("div");
+  suggestions.className = "item-suggestions";
+  for (const { item, entry } of matches) {
+    const name = String(item.name ?? "").trim();
+    const unit = String(item.unitPrice ?? item.unit_price ?? "");
+    const price = String(item.price ?? item.item_total ?? "");
+    const date = String(entry.transactionTime || "").split(" ")[0];
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = [
+      name, unit || "—", price || "—", date
+    ].filter(Boolean).join(" · ");
+    button.addEventListener("pointerdown", event => event.preventDefault());
+    button.addEventListener("click", () => {
+      nameInput.value = name;
+      unitInput.value = unit;
+      priceInput.value = price;
+      nameInput.focus();
+      suggestions.remove();
+      if (row.nextElementSibling?.classList.contains("item-suggestions")) row.nextElementSibling.remove();
+      saveItemsNotesToWorkspace();
+    });
+    suggestions.appendChild(button);
+  }
+  suggestions.addEventListener("focusout", event => {
+    if (event.relatedTarget !== nameInput && !suggestions.contains(event.relatedTarget)) suggestions.remove();
+  });
+  row.insertAdjacentElement("afterend", suggestions);
+}
 
 function createItemRow(nameValue = "", unitValue = "", priceValue = "") {
   const t = translations[currentLang];
@@ -3847,7 +3945,13 @@ function createItemRow(nameValue = "", unitValue = "", priceValue = "") {
   row.appendChild(priceInput);
 
   function attachAutoSave(input) {
-    input.addEventListener("input", autoSave);
+    input.addEventListener("input", () => {
+      autoSave();
+      const characters = row.nextElementSibling;
+      if (input === priceInput && characters?.classList.contains("item-price-characters")) {
+        characters.hidden = /[×xX]/.test(priceInput.value);
+      }
+    });
 
     input.addEventListener('focus', () => { // also highlight the row when focusing on any input
       document.querySelectorAll('.form-row.active')
@@ -3860,6 +3964,17 @@ function createItemRow(nameValue = "", unitValue = "", priceValue = "") {
   attachAutoSave(nameInput);
   attachAutoSave(unitInput);
   attachAutoSave(priceInput);
+  nameInput.addEventListener("focus", () => renderItemSuggestions(row, nameInput, unitInput, priceInput));
+  nameInput.addEventListener("click", () => renderItemSuggestions(row, nameInput, unitInput, priceInput));
+  nameInput.addEventListener("input", () => {
+    if (document.activeElement === nameInput) renderItemSuggestions(row, nameInput, unitInput, priceInput);
+  });
+  nameInput.addEventListener("focusout", event => {
+    const suggestions = row.nextElementSibling;
+    if (suggestions?.classList.contains("item-suggestions") && !suggestions.contains(event.relatedTarget)) {
+      suggestions.remove();
+    }
+  });
 
   const deleteBtn = document.createElement("button");
   deleteBtn.type = "button";
@@ -3910,6 +4025,8 @@ function createItemRow(nameValue = "", unitValue = "", priceValue = "") {
   });
 
   deleteBtn.addEventListener("click", () => {
+    if (row.nextElementSibling?.classList.contains("item-price-characters") ||
+        row.nextElementSibling?.classList.contains("item-suggestions")) row.nextElementSibling.remove();
     row.remove();
     saveItemsNotesToWorkspace();
   });
@@ -3988,6 +4105,28 @@ document.addEventListener("focusin", e => {
     name.style.flex = "3";
     unit.style.flex = "1";
     price.style.flex = "2";
+    if (!row.nextElementSibling?.classList.contains("item-price-characters")) {
+      const characters = document.createElement("div");
+      characters.className = "item-price-characters";
+      characters.hidden = /[×xX]/.test(price.value);
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = currentLang === "zh" ? "插入 × 表示数量" : "Insert × to indicate quantity";
+      button.setAttribute("aria-label", currentLang === "zh" ? "在总价前插入数量符号" : "Insert quantity symbol before total price");
+      button.addEventListener("pointerdown", event => event.preventDefault());
+      button.addEventListener("click", () => {
+        price.value = `×${price.value}`;
+        price.focus();
+        price.setSelectionRange(1, 1);
+        characters.hidden = true;
+        autoSave();
+      });
+      button.addEventListener("focusout", event => {
+        if (event.relatedTarget !== price) characters.remove();
+      });
+      characters.appendChild(button);
+      row.insertAdjacentElement("afterend", characters);
+    }
   }
 });
 
@@ -3998,6 +4137,12 @@ document.addEventListener("focusout", e => {
   const name = row.querySelector(".item-name");
   const unit = row.querySelector(".item-unit-price");
   const price = row.querySelector(".item-price");
+
+  const characters = row.nextElementSibling;
+  if (e.target === price && characters?.classList.contains("item-price-characters") &&
+      !characters.contains(e.relatedTarget)) {
+    characters.remove();
+  }
 
   // Reset to default flex values
   name.style.flex = "4";
@@ -4272,37 +4417,40 @@ async function saveEntry() {
       }
     }
 
-    // if merchant info available
-    if ((inputType === "expense" || inputType === "income" || inputType === "transfer") && ws.merchant !== "") {
-      const oldMerchant = loadedEntry_original?.merchant || [];
-      const newMerchant = entryData.merchant || [];
-
-      if (oldMerchant !== newMerchant) {
-        if (!settingsMap[repoId].merchants) {
-          settingsMap[repoId].merchants = {};
-        }
-        
-        // Add merchant if not exist in the merchant map yet
-        if (!settingsMap[repoId].merchants[newMerchant]) {
-          settingsMap[repoId].merchants[newMerchant] = [];
-        }
-
-        if (!settingsMap[repoId].merchants[newMerchant].includes(entryId)) {
-          settingsMap[repoId].merchants[newMerchant].push(entryId);
-        }
-
-        // Remove entry from old merchant
-        if (settingsMap[repoId].merchants[oldMerchant]) {
-          settingsMap[repoId].merchants[oldMerchant] =
-            settingsMap[repoId].merchants[oldMerchant].filter(id => id !== entryId);
-
-          if (settingsMap[repoId].merchants[oldMerchant].length === 0) {
-            delete settingsMap[repoId].merchants[oldMerchant];
-          }
-        }
+    const oldMerchant = loadedEntry_original?.merchant || "";
+    const newMerchant = entryData.merchant || "";
+    const merchantMap = settingsMap[repoId].merchants;
+    if (oldMerchant && oldMerchant !== newMerchant && merchantMap &&
+        Object.prototype.hasOwnProperty.call(merchantMap, oldMerchant)) {
+      merchantMap[oldMerchant] = merchantMap[oldMerchant].filter(id => id !== entryId);
+      if (!merchantMap[oldMerchant].length) delete merchantMap[oldMerchant];
+    }
+    if (newMerchant) {
+      if (!settingsMap[repoId].merchants) settingsMap[repoId].merchants = {};
+      if (!Object.prototype.hasOwnProperty.call(settingsMap[repoId].merchants, newMerchant)) {
+        Object.defineProperty(settingsMap[repoId].merchants, newMerchant,
+          { value: [], writable: true, enumerable: true, configurable: true });
+      }
+      if (!settingsMap[repoId].merchants[newMerchant].includes(entryId)) {
+        settingsMap[repoId].merchants[newMerchant].push(entryId);
       }
     }
 
+    if (!settingsMap[repoId].items) settingsMap[repoId].items = {};
+    const itemMap = settingsMap[repoId].items;
+    const oldItems = new Set((loadedEntry_original?.items || []).map(item => String(item?.name ?? "").trim()).filter(Boolean));
+    const newItems = new Set((entryData.items || []).map(item => String(item?.name ?? "").trim()).filter(Boolean));
+    for (const name of oldItems) {
+      if (newItems.has(name) || !Object.prototype.hasOwnProperty.call(itemMap, name)) continue;
+      itemMap[name] = itemMap[name].filter(id => id !== entryId);
+      if (!itemMap[name].length) delete itemMap[name];
+    }
+    for (const name of newItems) {
+      if (!Object.prototype.hasOwnProperty.call(itemMap, name)) {
+        Object.defineProperty(itemMap, name, { value: [], writable: true, enumerable: true, configurable: true });
+      }
+      if (!itemMap[name].includes(entryId)) itemMap[name].push(entryId);
+    }
     settingsMap[repoId].updatedAt = nextSyncTimestamp(settingsMap[repoId].updatedAt ?? 0);
 
     // Persist
@@ -5718,6 +5866,56 @@ function getRenderedTransactionWorkspace() {
   return subWorkspace;
 }
 
+async function handleTransactionSecondaryAction() {
+  const editor = historyStack.find(item => item[4] === transactionRenderedHistoryId);
+  if (!editor || !["create", "transaction"].includes(editor[0])) {
+    showStatusMessage(currentLang === "zh" ? "账单页面已失效，请重新打开。" : "The transaction is no longer available. Reopen it.", "error");
+    return;
+  }
+
+  const button = document.getElementById("second-btn-nav");
+  if (button.disabled) return;
+  button.disabled = true;
+  const saveButtons = ["save-btn-nav", "save-btn-headerbar"].map(id => document.getElementById(id));
+  const saveButtonStates = saveButtons.map(item => item.disabled);
+  saveButtons.forEach(item => { item.disabled = true; });
+  try {
+    flushAutoSave();
+    if (editor[0] === "create") {
+      delete workspace.create;
+      await showPage("create", editor[1], {});
+      return;
+    }
+
+    const { repoId, transactionId } = editor[2] || {};
+    if (!localLedgerDataMap[repoId]?.[transactionId]) {
+      showStatusMessage(currentLang === "zh" ? "原账目已不存在。" : "The original entry no longer exists.", "error");
+      return;
+    }
+    await deleteEntry(repoId, transactionId);
+    flushAutoSave();
+    delete workspace.transactions[transactionId];
+    const editorIndex = historyStack.findIndex(item => item[4] === editor[4]);
+    if (editorIndex !== -1) {
+      removedPageHistoryIds.add(editor[4]);
+      if (transactionRenderedHistoryId === editor[4]) transactionRenderedHistoryId = null;
+      if (editorIndex === historyStack.length - 1) {
+        closeSelector();
+        history.back();
+      } else {
+        historyStack.splice(editorIndex, 1);
+        syncPageStackLayout();
+      }
+    }
+  } catch (error) {
+    console.error("Failed to process transaction action:", error);
+    showStatusMessage(currentLang === "zh" ? "操作失败，请检查账本数据和存储。" : "Action failed. Check ledger data and storage.", "error", 8000);
+  } finally {
+    button.disabled = false;
+    saveButtons.forEach((item, index) => { item.disabled = saveButtonStates[index]; });
+  }
+}
+
 const accountTitleHeader = document.querySelector(".header-bar");
 const accountTitle = document.getElementById("app-title");
 const accountTitleReturn = document.getElementById("return-btn");
@@ -5838,7 +6036,7 @@ async function showPage(name, title = latestTitle, options = {}) {
     const pageHistoryId = crypto.randomUUID();
     history.pushState({ page: latestPage, pageHistoryId }, "", location.href);
     historyStack.push([latestPage, latestTitle, options, undefined, pageHistoryId]);
-  } else if (name === "filtered-entries" || name === "transaction") {
+  } else if (name === "filtered-entries" || name === "transaction" || name === "create") {
     const sameTransaction = name !== "transaction" ||
       latestOptions?.transactionId === options.transactionId;
     const focused = sameTransaction && historyStack[historyStack.length - 1][3];
@@ -6025,6 +6223,7 @@ async function showPage(name, title = latestTitle, options = {}) {
     const nav = document.getElementById("transaction-nav")
     nav.style.display = "flex";
     nav.style.zIndex = target.style.zIndex; // use same zIndex as the transaction page
+    document.getElementById("second-btn-nav").onclick = handleTransactionSecondaryAction;
 
     document.querySelectorAll('.form-row label').forEach(label => {
       label.style.width = (currentLang === 'zh') ? '8%' : '15%';
@@ -6229,6 +6428,15 @@ async function showPage(name, title = latestTitle, options = {}) {
     } catch (error) {
       console.error("Failed to open grocery search:", error);
       showStatusMessage(currentLang === "zh" ? "无法打开购物搜索，请检查本地数据。" : "Cannot open grocery search. Check local data.", "error", 8000);
+    }
+
+  } else if (latestPage === "inventory") {
+    disablePageSwipe(target);
+    try {
+      renderInventoryPage();
+    } catch (error) {
+      console.error("Failed to open inventory:", error);
+      showStatusMessage(currentLang === "zh" ? "无法打开库存，请检查账本数据。" : "Cannot open inventory. Check ledger data.", "error", 8000);
     }
 
   } else { // for all other pages
@@ -6602,8 +6810,20 @@ async function deleteEntry(repoId, entryId) {
   // Remove from local data
   delete localLedgerData[entryId];
 
-  // Remove from settings tags
   removeEntryFromTagMap(settingsMap, repoId, entry);
+  const merchantMap = settingsMap[repoId].merchants;
+  if (entry.merchant && merchantMap &&
+      Object.prototype.hasOwnProperty.call(merchantMap, entry.merchant)) {
+    merchantMap[entry.merchant] = merchantMap[entry.merchant].filter(id => id !== entryId);
+    if (!merchantMap[entry.merchant].length) delete merchantMap[entry.merchant];
+  }
+  const itemMap = settingsMap[repoId].items;
+  for (const item of entry.items || []) {
+    const name = String(item?.name ?? "").trim();
+    if (!name || !itemMap || !Object.prototype.hasOwnProperty.call(itemMap, name)) continue;
+    itemMap[name] = itemMap[name].filter(id => id !== entryId);
+    if (!itemMap[name].length) delete itemMap[name];
+  }
 
   settingsMap[repoId].updatedAt = nextSyncTimestamp(settingsMap[repoId].updatedAt ?? 0);
 
@@ -6633,6 +6853,7 @@ function removeEntryFromTagMap(settingsMap, repoId, entry) {
       delete tagMap[tag];
     }
   }
+
 }
 
 function loadEntryIntoWorkspace(repoId, entryId) {
@@ -11009,6 +11230,7 @@ async function setLanguage(lang, sync = true) {
   document.getElementById("nav-accounts").textContent = t.navAccounts;
   document.getElementById("nav-transaction").textContent = t.navTransaction;
   document.getElementById("nav-utilities").textContent = t.navUtilities;
+  document.getElementById("open-inventory").textContent = currentLang === "zh" ? "库存管理" : "Inventory";
   document.getElementById("nav-settings").textContent = t.settings;
 
   if (sync) {
@@ -12160,16 +12382,20 @@ function renderEntryByType(e) {
   return "";
 }
 
+function renderEntryItemLine(item) {
+  return [item.name, item.unitPrice ?? item.unit_price, item.price ?? item.item_total]
+    .filter(value => value != null && String(value).trim() !== "")
+    .map(value => String(value).trim())
+    .join(" ");
+}
+
 function renderEntryDetails(merchant, items, notes) {
   const lines = [];
   if (typeof merchant === "string" && merchant.trim()) lines.push(merchant.trim());
   if (Array.isArray(items)) {
     for (const item of items) {
       if (!item) continue;
-      const line = [item.name, item.unitPrice ?? item.unit_price, item.price ?? item.item_total]
-        .filter(value => value != null && String(value).trim() !== "")
-        .map(value => String(value).trim())
-        .join(" ");
+      const line = renderEntryItemLine(item);
       if (line) lines.push(line);
     }
   }
@@ -14166,6 +14392,925 @@ updateBtns.forEach(btn => {
   });
 });
 
+function inventoryItemQuantity(item) {
+  const match = String(item.price ?? item.item_total ?? "").trim().match(/^[×xX]\s*(\d+)$/);
+  const quantity = match ? Number(match[1]) : 1;
+  return Number.isSafeInteger(quantity) && quantity > 0 ? quantity : 1;
+}
+
+function inventoryItemSignature(item) {
+  return JSON.stringify([String(item.name || ""), String(item.unitPrice ?? item.unit_price ?? ""),
+    String(item.price ?? item.item_total ?? "")]);
+}
+
+function inventoryPrice(raw, name) {
+  const match = String(raw ?? "").trim().match(/^\$?\s*(\d+(?:\.\d+)?|\.\d+)\s*(?:\/\s*([a-zA-Z]+))?$/);
+  if (!match) return null;
+  const amount = Number(match[1]);
+  if (!Number.isFinite(amount)) return null;
+  const spec = String(name).match(/\b\d+(?:\.\d+)?\s*(?:kg|g|lb|oz|ml|l)\b/i);
+  const unit = match[2] ? match[2].toLowerCase() : spec ? `each:${spec[0].replace(/\s+/g, "").toLowerCase()}` : "each";
+  return { amount, unit };
+}
+
+function inventoryData(settings) {
+  if (settings.inventory === undefined) return { products: [] };
+  if (!settings.inventory || !Array.isArray(settings.inventory.products)) throw new Error("Invalid inventory data");
+  return settings.inventory;
+}
+
+function resolveInventoryBatches(entries, inventory) {
+  const resolved = new Map(), owners = new Map();
+  const productIds = new Set(), batchIds = new Set(), useIds = new Set();
+  for (const product of inventory.products) {
+    if (!product || typeof product.id !== "string" || typeof product.name !== "string" ||
+        !Array.isArray(product.batches) || !Array.isArray(product.uses) || productIds.has(product.id)) throw new Error("Invalid inventory product");
+    productIds.add(product.id);
+    for (const use of product.uses) {
+      if (!use || typeof use.id !== "string" || useIds.has(use.id) ||
+          typeof use.batchId !== "string" || !product.batches.some(batch => batch?.id === use.batchId) ||
+          !/^\d{4}-\d{2}-\d{2}$/.test(use.startDate) ||
+          (use.endDate !== null && (!/^\d{4}-\d{2}-\d{2}$/.test(use.endDate) || use.startDate > use.endDate)) ||
+          (use.purchasePrice !== undefined && typeof use.purchasePrice !== "string") ||
+          (use.purchaseCurrency !== undefined && typeof use.purchaseCurrency !== "string") ||
+          (use.purchaseName !== undefined && typeof use.purchaseName !== "string")) throw new Error("Invalid inventory usage");
+      useIds.add(use.id);
+    }
+    for (const batch of product.batches) {
+      if (!batch || typeof batch.id !== "string" || typeof batch.entryId !== "string" ||
+          typeof batch.signature !== "string" || typeof batch.sourceName !== "string" ||
+          typeof batch.nameUnique !== "boolean" || !Number.isInteger(batch.itemIndex) || batch.itemIndex < 0 ||
+          batchIds.has(batch.id) ||
+          (batch.quantityOverride !== null && (!Number.isSafeInteger(batch.quantityOverride) || batch.quantityOverride < 0)) ||
+          (batch.priceOverride !== null && typeof batch.priceOverride !== "string") ||
+          (batch.deletedFinishedCount !== undefined &&
+            (!Number.isSafeInteger(batch.deletedFinishedCount) || batch.deletedFinishedCount < 0))) {
+        throw new Error("Invalid inventory batch");
+      }
+      batchIds.add(batch.id);
+      const entry = entries[batch.entryId];
+      const items = entry?.type === "expense" && Array.isArray(entry.items) ? entry.items : [];
+      const exact = items.map((item, index) => ({ item, index }))
+        .filter(({ item }) => item && typeof item === "object" && inventoryItemSignature(item) === batch.signature);
+      let candidate = exact.length === 1 ? exact[0] : exact.find(({ index }) => index === batch.itemIndex);
+      if (!candidate && exact.length === 0 && batch.nameUnique) {
+        const signature = JSON.parse(batch.signature);
+        if (!Array.isArray(signature) || typeof signature[0] !== "string") throw new Error("Invalid inventory batch signature");
+        const sourceName = signature[0].trim().toLowerCase();
+        const named = items.map((item, index) => ({ item, index }))
+          .filter(({ item }) => item && typeof item === "object" && String(item.name || "").trim().toLowerCase() === sourceName);
+        if (named.length === 1 && named[0].index === batch.itemIndex) candidate = named[0];
+      }
+      if (!candidate) {
+        resolved.set(batch.id, null);
+        continue;
+      }
+      const key = JSON.stringify([batch.entryId, candidate.index]);
+      const result = { ...candidate, entry, key };
+      resolved.set(batch.id, result);
+      if (!owners.has(key)) owners.set(key, []);
+      owners.get(key).push(batch.id);
+    }
+  }
+  for (const ids of owners.values()) {
+    if (ids.length > 1) ids.forEach(id => resolved.set(id, null));
+  }
+  return resolved;
+}
+
+function inventoryBatchState(batch, product, resolved) {
+  const source = resolved.get(batch.id);
+  if (!source) return { batch, source: null, remaining: 0, available: 0, invalid: true };
+  const uses = product.uses.filter(use => use.batchId === batch.id);
+  const finished = uses.filter(use => use.endDate !== null).length + (batch.deletedFinishedCount ?? 0);
+  const inUse = uses.filter(use => use.endDate === null).length;
+  const used = finished + inUse;
+  const quantity = inventoryItemQuantity(source.item);
+  return { batch, source, quantity, used, finished, inUse,
+    remaining: Math.max(0, quantity - used), available: Math.max(0, quantity - used),
+    invalid: used > quantity };
+}
+
+function inventorySummary(product, resolved) {
+  const batches = product.batches.map(batch => inventoryBatchState(batch, product, resolved));
+  const remaining = batches.reduce((sum, batch) => sum + batch.remaining, 0);
+  return { batches, remaining };
+}
+
+function inventoryNextBatch(product, resolved) {
+  const states = inventorySummary(product, resolved).batches;
+  if (states.some(state => state.invalid)) throw new Error("Inventory has unresolved or overused batches");
+  const available = states.filter(state => state.available > 0);
+  if (!available.length || available.some(state => !/^\d{4}-\d{2}-\d{2}/.test(state.source.entry.transactionTime || ""))) {
+    throw new Error("No available stock or missing purchase dates");
+  }
+  available.sort((a, b) => String(a.source.entry.transactionTime).localeCompare(String(b.source.entry.transactionTime)) ||
+    a.batch.entryId.localeCompare(b.batch.entryId) || a.batch.itemIndex - b.batch.itemIndex);
+  return available[0].batch;
+}
+
+function startInventoryUse(product, resolved, startDate, id) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(startDate)) throw new Error("Invalid start date");
+  if (product.uses.some(use => use.endDate === null)) throw new Error("Inventory item is already in use");
+  const batch = inventoryNextBatch(product, resolved);
+  const source = resolved.get(batch.id);
+  product.uses.push({
+    id, batchId: batch.id, startDate, endDate: null,
+    purchaseName: String(source.item.name || ""),
+    purchasePrice: String(source.item.unitPrice ?? source.item.unit_price ?? ""),
+    purchaseCurrency: String(source.entry.currency || "")
+  });
+}
+
+function finishInventoryUse(product, id, endDate) {
+  const use = product.uses.find(item => item.id === id);
+  if (!use || use.endDate !== null) throw new Error("Inventory item is not in use");
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(endDate) || endDate < use.startDate) throw new Error("Invalid finish date");
+  use.endDate = endDate;
+}
+
+function cancelInventoryUse(product, id) {
+  const index = product.uses.findIndex(item => item.id === id);
+  if (index < 0 || product.uses[index].endDate !== null) throw new Error("Inventory item is not in use");
+  product.uses.splice(index, 1);
+}
+
+function validInventoryDate(date) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return false;
+  const time = Date.parse(`${date}T00:00:00Z`);
+  return Number.isFinite(time) && new Date(time).toISOString().slice(0, 10) === date;
+}
+
+function editInventoryUse(product, id, startDate, endDate) {
+  const use = product.uses.find(item => item.id === id);
+  if (!use || use.endDate === null) throw new Error("Inventory usage is not finished");
+  if (!validInventoryDate(startDate) || !validInventoryDate(endDate) || endDate < startDate) {
+    throw new Error("Invalid usage dates");
+  }
+  use.startDate = startDate;
+  use.endDate = endDate;
+}
+
+function deleteInventoryUse(product, id) {
+  const index = product.uses.findIndex(item => item.id === id);
+  if (index < 0 || product.uses[index].endDate === null) throw new Error("Inventory usage is not finished");
+  const batch = product.batches.find(item => item.id === product.uses[index].batchId);
+  if (!batch) throw new Error("Inventory batch no longer exists");
+  const count = batch.deletedFinishedCount === undefined ? 0 : batch.deletedFinishedCount;
+  if (!Number.isSafeInteger(count) || count < 0 || count === Number.MAX_SAFE_INTEGER) {
+    throw new Error("Invalid deleted usage count");
+  }
+  batch.deletedFinishedCount = count + 1;
+  product.uses.splice(index, 1);
+}
+
+function restoreInventoryUse(product, id) {
+  const use = product.uses.find(item => item.id === id);
+  if (!use || use.endDate === null) throw new Error("Inventory usage is not finished");
+  product.uses = product.uses.filter(item => item.endDate !== null);
+  use.endDate = null;
+}
+
+function ledgerItemSearch(entries, query, itemMap) {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return [];
+  let candidates;
+  if (itemMap === undefined) {
+    candidates = Object.entries(entries || {}).map(([entryId, entry]) => ({ entryId, entry }));
+  } else {
+    const indexedNames = new Map();
+    for (const [name, entryIds] of Object.entries(itemMap)) {
+      if (!name.toLowerCase().includes(needle)) continue;
+      if (!Array.isArray(entryIds)) throw new Error("Invalid ledger item index");
+      for (const entryId of entryIds) {
+        if (!indexedNames.has(entryId)) indexedNames.set(entryId, new Set());
+        indexedNames.get(entryId).add(name);
+      }
+    }
+    candidates = [...indexedNames].map(([entryId, names]) => ({ entryId, entry: entries?.[entryId], names }));
+  }
+  const matches = [];
+  for (const { entryId, entry, names } of candidates) {
+    if (entry?.type !== "expense" || !Array.isArray(entry.items)) continue;
+    entry.items.forEach((item, itemIndex) => {
+      if (item && typeof item === "object" &&
+          String(item.name || "").toLowerCase().includes(needle) &&
+          (!names || names.has(String(item.name || "").trim()))) matches.push({ entryId, entry, item, itemIndex });
+    });
+  }
+  return matches.sort((a, b) => String(b.entry.transactionTime || "").localeCompare(String(a.entry.transactionTime || "")));
+}
+
+function lowestLedgerPrices(entries, query) {
+  const prices = new Map(), unpriced = [];
+  for (const match of ledgerItemSearch(entries, query)) {
+    const name = String(match.item.name || "").trim();
+    const price = inventoryPrice(match.item.unitPrice ?? match.item.unit_price, name);
+    if (!price || !match.entry.currency) {
+      unpriced.push(match);
+      continue;
+    }
+    const key = JSON.stringify([name.toLowerCase(), match.entry.currency, price.unit]);
+    const previous = prices.get(key);
+    if (!previous || price.amount < previous.price.amount) prices.set(key, { ...match, name, price });
+  }
+  return { prices: [...prices.values()].sort((a, b) => a.name.localeCompare(b.name)), unpriced };
+}
+
+function inventoryUsageDetails(use, batch, resolved) {
+  const source = resolved.get(batch.id);
+  const price = source
+    ? String(source.item.unitPrice ?? source.item.unit_price ?? "")
+    : String(use.purchasePrice ?? batch.priceOverride ?? "");
+  const currency = source ? String(source.entry.currency ?? "") : String(use.purchaseCurrency ?? "");
+  const start = Date.parse(`${use.startDate}T00:00:00Z`);
+  const end = Date.parse(`${use.endDate}T00:00:00Z`);
+  const validDate = (time, date) => Number.isFinite(time) && new Date(time).toISOString().slice(0, 10) === date;
+  const days = validDate(start, use.startDate) && validDate(end, use.endDate) && end >= start
+    ? (end - start) / 86400000 + 1 : null;
+  const parsed = inventoryPrice(price, "");
+  const dailyPrice = days !== null && parsed?.unit === "each" ? (parsed.amount / days).toFixed(2) : null;
+  return { price, currency, days, dailyPrice };
+}
+
+function renderLedgerPriceHistory(repoId, query) {
+  const box = document.getElementById("historyBox");
+  box.replaceChildren();
+  if (!query.trim()) return;
+  const { prices, unpriced } = lowestLedgerPrices(localLedgerDataMap[repoId], query);
+  if (!prices.length && !unpriced.length) {
+    box.textContent = currentLang === "zh" ? "没有匹配的账目商品" : "No matching ledger items";
+    return;
+  }
+  for (const record of prices) {
+    const unit = record.price.unit.startsWith("each:")
+      ? `${record.price.unit.slice(5)}/each` : record.price.unit;
+    const line = document.createElement("div");
+    line.textContent = `${record.name} · ${record.entry.currency} ${record.price.amount}/${unit} · ${record.entry.merchant || "—"} · ${record.entry.transactionTime || "—"}`;
+    box.appendChild(line);
+  }
+  if (unpriced.length) {
+    const warning = document.createElement("div");
+    warning.textContent = currentLang === "zh"
+      ? `${unpriced.length} 条记录缺少可比较的单价或币种，未计入最低价。`
+      : `${unpriced.length} records have no comparable unit price or currency and are excluded.`;
+    box.appendChild(warning);
+  }
+}
+
+let inventoryUI = { repoId: null, targetId: null, fallbackTargetId: null, query: "" };
+const inventoryExpanded = new Set();
+const inventoryHistoryExpanded = new Set();
+let inventorySaving = false;
+
+function inventoryElement(tag, text, className) {
+  const element = document.createElement(tag);
+  if (text !== undefined) element.textContent = text;
+  if (className) element.className = className;
+  return element;
+}
+
+function inventoryToday() {
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+}
+
+function inventoryMessage(zh, en, type = "error") {
+  showStatusMessage(currentLang === "zh" ? zh : en, type, 6000);
+}
+
+async function saveInventory(repoId, mutate) {
+  if (inventorySaving) {
+    inventoryMessage("正在保存库存，请稍候。", "Inventory is being saved. Please wait.");
+    return false;
+  }
+  inventorySaving = true;
+  const settings = settingsMap[repoId];
+  const previous = settings.inventory;
+  const previousUpdated = settings.updatedAt;
+  let savedLocally = false;
+  try {
+    const next = JSON.parse(JSON.stringify(inventoryData(settings)));
+    mutate(next);
+    settings.inventory = next;
+    settings.updatedAt = nextSyncTimestamp(settings.updatedAt ?? 0);
+    try {
+      await saveLocalJsonData("ledger-settings.json", settingsMap);
+      savedLocally = true;
+    } catch (error) {
+      settings.inventory = previous;
+      settings.updatedAt = previousUpdated;
+      throw error;
+    }
+    queueSyncChange({ repoId }, "更新库存", "Updated inventory");
+    return true;
+  } catch (error) {
+    console.error("Failed to update inventory:", error);
+    if (savedLocally) return true;
+    inventoryMessage("库存保存失败，请检查本地数据和存储。", "Could not save inventory. Check local data and storage.");
+    return false;
+  } finally {
+    inventorySaving = false;
+  }
+}
+
+function inventoryLabeledInput(label, input) {
+  const wrapper = inventoryElement("label", undefined, "inventory-field");
+  wrapper.append(inventoryElement("span", label), input);
+  return wrapper;
+}
+
+function inventoryUsageSummary({ currency, days, dailyPrice }, inProgress = false, futureStart = false) {
+  const line = inventoryElement("span", undefined, "inventory-usage-summary");
+  const currencyLabel = currency || (currentLang === "zh" ? "币种未记录" : "Currency not recorded");
+  const dayLabel = futureStart ? (currentLang === "zh" ? "尚未到开始日期" : "Start date is in the future")
+    : days === null ? (currentLang === "zh" ? "使用天数不可用" : "Duration unavailable")
+      : currentLang === "zh" ? `${inProgress ? "已使用 " : "共使用 "}${days} 天`
+        : `${days} ${days === 1 ? "day" : "days"}${inProgress ? " used" : " total"}`;
+  line.append(inventoryElement("span", `${dayLabel} · ${currentLang === "zh" ? "日均" : "Daily"} `),
+    inventoryElement("span", currencyLabel, "inventory-currency"),
+    inventoryElement("span", ` ${dailyPrice ?? "—"}`));
+  if (dailyPrice === null) line.title = futureStart
+    ? (currentLang === "zh" ? "尚未到开始日期，暂不能计算日均价格。" : "Daily price is unavailable before the start date.")
+    : (currentLang === "zh" ? "日期无效或单价不是可计算的每件价格。" : "Dates are invalid or the unit price cannot be calculated per item.");
+  return line;
+}
+
+function inventoryButton(zh, en, action, variant = "") {
+  const button = inventoryElement("button", currentLang === "zh" ? zh : en);
+  button.type = "button";
+  if (variant) button.classList.add(`inventory-button-${variant}`);
+  button.onclick = action;
+  return button;
+}
+
+function setInventoryActionsVisible(row, actions, visible) {
+  row.classList.toggle("show-actions", visible);
+  actions.inert = !visible;
+}
+
+function attachInventorySwipeActions(row, actions, label) {
+  actions.inert = true;
+  const setVisible = visible => setInventoryActionsVisible(row, actions, visible);
+  row.addEventListener("contextmenu", event => {
+    if (event.target.closest("input, label")) return;
+    event.preventDefault();
+    setVisible(true);
+  });
+  row.tabIndex = 0;
+  row.setAttribute("role", "group");
+  row.setAttribute("aria-label", label);
+  row.addEventListener("keydown", event => {
+    if (event.key === "Escape" && row.classList.contains("show-actions")) {
+      setVisible(false);
+      row.focus();
+    } else if (event.target === row && (event.key === "Enter" || event.key === " ")) {
+      event.preventDefault();
+      setVisible(true);
+      actions.children[0].focus();
+    }
+  });
+  let startX;
+  attachMobileGesture(row, {
+    allowNativeControls: true,
+    dragMode: "immediate",
+    dragDirection: "horizontal",
+    mouseDrag: true,
+    passThroughClick: true,
+    canDrag: event => !event.target.closest("input, label, button:not(.inventory-ledger-link)"),
+    onDragStart: (event, element, x) => {
+      element._scrolling = false;
+      startX = x;
+    },
+    onDragEnd: event => {
+      const endX = event.changedTouches?.[0]?.clientX ?? event.clientX;
+      if (event.type !== "touchcancel" && startX !== undefined && Number.isFinite(endX)) {
+        if (startX - endX > 40) setVisible(true);
+        else if (startX - endX < -40) setVisible(false);
+      }
+      startX = undefined;
+    }
+  });
+  return setVisible;
+}
+
+function inventoryLedgerLine(item, entry) {
+  const content = inventoryElement("span", undefined, "inventory-ledger-line");
+  content.appendChild(inventoryElement("span", renderEntryItemLine(item), "inventory-ledger-item"));
+  const date = String(entry.transactionTime || "").split(" ")[0];
+  content.appendChild(inventoryElement("span", [date, entry.merchant].filter(Boolean).join(" · ") || "—", "inventory-ledger-meta"));
+  return content;
+}
+
+function inventoryLedgerButton(repoId, entryId) {
+  const link = inventoryElement("a", undefined, "inventory-ledger-link");
+  link.href = "#";
+  link.onclick = event => {
+    event.preventDefault();
+    if (!localLedgerDataMap[repoId]?.[entryId]) {
+      return inventoryMessage("原账目已不存在。", "The original entry no longer exists.");
+    }
+    showPage("transaction", translations[currentLang].edit, {
+      mode: "loadExistingEntry", repoId, transactionId: entryId
+    });
+  };
+  return link;
+}
+
+function renderInventoryPage() {
+  const repoId = String(selectedRepos.activeLedgerRepo.id);
+  if (inventoryUI.repoId !== repoId) {
+    inventoryUI = { repoId, targetId: null, fallbackTargetId: null, query: "" };
+    inventoryExpanded.clear();
+    inventoryHistoryExpanded.clear();
+  }
+  const entries = localLedgerDataMap[repoId];
+  const settings = settingsMap[repoId];
+  if (!entries || !settings) throw new Error("Inventory ledger is unavailable");
+  const inventory = inventoryData(settings);
+  const resolved = resolveInventoryBatches(entries, inventory);
+  const fallbackTarget = inventory.products.find(product => product.id === inventoryUI.fallbackTargetId);
+  if (!fallbackTarget) inventoryUI.fallbackTargetId = null;
+  let target = inventory.products.find(product => product.id === inventoryUI.targetId);
+  if (inventoryUI.targetId !== null && !target) {
+    target = fallbackTarget;
+    inventoryUI.targetId = target ? target.id : null;
+  }
+  const root = document.getElementById("inventory-content");
+  root.replaceChildren();
+
+  const searchSection = inventoryElement("section", undefined, "inventory-section inventory-search-section");
+  const search = document.createElement("input");
+  search.type = "search";
+  search.value = inventoryUI.query;
+  search.placeholder = currentLang === "zh" ? "搜索商品名称" : "Search item names";
+  search.setAttribute("aria-label", search.placeholder);
+  searchSection.appendChild(search);
+  const destination = document.createElement("select");
+  destination.setAttribute("aria-label", currentLang === "zh" ? "添加方式" : "Add to inventory");
+  const newOption = inventoryElement("option", currentLang === "zh" ? "新增物品" : "Create new item");
+  newOption.value = "";
+  destination.appendChild(newOption);
+  for (const product of inventory.products) {
+    const option = inventoryElement("option", currentLang === "zh"
+      ? `加入已有物品：${product.name}` : `Add to existing item: ${product.name}`);
+    option.value = `product:${product.id}`;
+    destination.appendChild(option);
+  }
+  destination.value = target ? `product:${target.id}` : "";
+  destination.onchange = () => {
+    const selected = inventory.products.find(product => `product:${product.id}` === destination.value);
+    inventoryUI.targetId = selected ? selected.id : null;
+  };
+  searchSection.appendChild(destination);
+  const results = inventoryElement("div", undefined, "inventory-results");
+  searchSection.appendChild(results);
+  const addButton = inventoryButton("添加所选", "Add selected", async () => {
+    const selected = [...results.querySelectorAll("input[type=checkbox]:checked:not(:disabled)")];
+    if (!selected.length) {
+      inventoryMessage("请先选择购买记录。", "Select purchases first.");
+      return;
+    }
+    const selectedTargetId = inventoryUI.targetId;
+    const query = search.value;
+    const name = query.trim();
+    if (selectedTargetId === null && !name) {
+      inventoryMessage("请输入商品名称。", "Enter an item name.");
+      return;
+    }
+    const refs = selected.map(box => ({ entryId: box.dataset.entryId, index: Number(box.dataset.itemIndex), signature: box.dataset.signature }));
+    let savedTargetId;
+    const saved = await saveInventory(repoId, data => {
+      let product = selectedTargetId !== null && data.products.find(item => item.id === selectedTargetId);
+      if (selectedTargetId !== null && !product) throw new Error("Inventory item no longer exists");
+      if (!product) {
+        product = { id: crypto.randomUUID(), name, batches: [], uses: [] };
+        data.products.push(product);
+      }
+      savedTargetId = product.id;
+      const currentResolved = resolveInventoryBatches(localLedgerDataMap[repoId], data);
+      const used = new Set([...currentResolved.values()].filter(Boolean).map(source => source.key));
+      for (const ref of refs) {
+        const entry = localLedgerDataMap[repoId]?.[ref.entryId];
+        const item = entry?.type === "expense" ? entry.items?.[ref.index] : null;
+        const key = JSON.stringify([ref.entryId, ref.index]);
+        if (!item || inventoryItemSignature(item) !== ref.signature || used.has(key)) throw new Error("Selected purchase is unavailable or already added");
+        const sourceName = String(item.name || "").trim();
+        const nameUnique = entry.items.filter(candidate => candidate && typeof candidate === "object" &&
+          String(candidate.name || "").trim().toLowerCase() === sourceName.toLowerCase()).length === 1;
+        product.batches.push({ id: crypto.randomUUID(), entryId: ref.entryId, itemIndex: ref.index,
+          signature: inventoryItemSignature(item), sourceName, nameUnique,
+          quantityOverride: null, priceOverride: null });
+        used.add(key);
+      }
+    });
+    if (saved) {
+      if (inventoryUI.query === query && inventoryUI.targetId === selectedTargetId) {
+        inventoryUI.targetId = savedTargetId;
+      }
+      renderInventoryPage();
+    }
+  }, "primary");
+  searchSection.appendChild(addButton);
+  root.appendChild(searchSection);
+
+  function updateDestination() {
+    inventoryUI.query = search.value;
+    const name = search.value.trim().toLowerCase();
+    const matchesName = product => product.name.trim().toLowerCase() === name;
+    const matchingProduct = name && (fallbackTarget && matchesName(fallbackTarget)
+      ? fallbackTarget : inventory.products.find(matchesName));
+    const selected = matchingProduct || fallbackTarget;
+    inventoryUI.targetId = selected ? selected.id : null;
+    destination.value = selected ? `product:${selected.id}` : "";
+  }
+
+  function renderResults() {
+    inventoryUI.query = search.value;
+    results.replaceChildren();
+    const linked = new Set([...resolved.values()].filter(Boolean).map(source => source.key));
+    const matches = ledgerItemSearch(entries, search.value, settings.items ?? {})
+      .filter(match => !linked.has(JSON.stringify([match.entryId, match.itemIndex])));
+    if (!search.value.trim()) return;
+    if (!matches.length) {
+      results.appendChild(inventoryElement("p", currentLang === "zh" ? "没有可添加的账目商品。" : "No ledger items available to add."));
+      return;
+    }
+    for (const match of matches) {
+      const row = inventoryElement("label", undefined, "inventory-search-result");
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.dataset.entryId = match.entryId;
+      checkbox.dataset.itemIndex = String(match.itemIndex);
+      checkbox.dataset.signature = inventoryItemSignature(match.item);
+      checkbox.onchange = () => {
+        search.value = String(match.item.name || "").trim();
+        updateDestination();
+      };
+      row.append(checkbox, inventoryLedgerLine(match.item, match.entry));
+      results.appendChild(row);
+    }
+  }
+  search.oninput = () => {
+    updateDestination();
+    renderResults();
+  };
+  renderResults();
+
+  const list = inventoryElement("section", undefined, "inventory-section");
+  list.appendChild(inventoryElement("h3", currentLang === "zh" ? "库存" : "Inventory"));
+  if (!inventory.products.length) list.appendChild(inventoryElement("p", currentLang === "zh" ? "暂无库存物品。" : "No inventory items."));
+  for (const product of inventory.products) renderInventoryProduct(list, repoId, product, resolved);
+  root.appendChild(list);
+}
+
+function renderInventoryProduct(container, repoId, product, resolved) {
+  const card = inventoryElement("article", undefined, "inventory-card");
+  const summary = inventorySummary(product, resolved);
+  const title = inventoryElement("div", undefined, "inventory-card-title");
+  const originalName = product.name;
+  const nameText = inventoryElement("strong", product.name);
+  const nameInput = inventoryElement("input", undefined, "inventory-title-input");
+  nameInput.type = "text";
+  nameInput.value = product.name;
+  nameInput.setAttribute("aria-label", currentLang === "zh" ? "库存物品名称" : "Inventory item name");
+  title.append(nameText, nameInput);
+  const titleActions = inventoryElement("div", undefined, "inventory-title-actions");
+  const addPurchaseButton = inventoryButton("+", "+", () => {
+    inventoryUI.targetId = product.id;
+    inventoryUI.fallbackTargetId = product.id;
+    inventoryUI.query = product.name;
+    renderInventoryPage();
+    document.querySelector("#inventory-content input[type=search]")?.focus();
+  }, "add");
+  addPurchaseButton.setAttribute("aria-label", currentLang === "zh" ? `添加${product.name}购买记录` : `Add purchases for ${product.name}`);
+  titleActions.appendChild(addPurchaseButton);
+  const details = inventoryElement("div", undefined, "inventory-details");
+  details.id = `inventory-details-${product.id}`;
+  details.hidden = !inventoryExpanded.has(product.id);
+  nameText.hidden = !details.hidden;
+  nameInput.hidden = details.hidden;
+  const expandButton = inventoryButton("", "", () => {
+    details.hidden = !details.hidden;
+    nameText.hidden = !details.hidden;
+    nameInput.hidden = details.hidden;
+    if (details.hidden) inventoryExpanded.delete(product.id);
+    else inventoryExpanded.add(product.id);
+    expandButton.setAttribute("aria-expanded", String(!details.hidden));
+    expandButton.setAttribute("aria-label", currentLang === "zh"
+      ? `${details.hidden ? "展开" : "收起"}${product.name}详情`
+      : `${details.hidden ? "Expand" : "Collapse"} details for ${product.name}`);
+  }, "expand");
+  expandButton.setAttribute("aria-controls", details.id);
+  expandButton.setAttribute("aria-expanded", String(!details.hidden));
+  expandButton.setAttribute("aria-label", currentLang === "zh"
+    ? `${details.hidden ? "展开" : "收起"}${product.name}详情`
+    : `${details.hidden ? "Expand" : "Collapse"} details for ${product.name}`);
+  titleActions.appendChild(expandButton);
+  const saveButton = inventoryButton("保存", "Save", async () => {
+    const name = nameInput.value.trim();
+    if (!name) return inventoryMessage("请输入库存物品名称。", "Enter an inventory item name.");
+    if (name === originalName) return;
+    if (await saveInventory(repoId, data => {
+      const currentProduct = data.products.find(item => item.id === product.id);
+      if (!currentProduct) throw new Error("Inventory item no longer exists");
+      if (currentProduct.name !== originalName) throw new Error("Inventory name changed while editing");
+      currentProduct.name = name;
+    })) renderInventoryPage();
+  }, "primary");
+  title.appendChild(titleActions);
+  card.appendChild(title);
+  const unresolved = summary.batches.some(batch => batch.invalid);
+  card.appendChild(inventoryElement("p", `${currentLang === "zh" ? "剩余库存" : "Remaining"}: ${summary.remaining}${unresolved ? (currentLang === "zh" ? "（部分记录需处理）" : " (records need attention)") : ""}`));
+
+  const batchList = inventoryElement("div", undefined, "inventory-batches");
+  const sortedBatches = [...summary.batches].sort((a, b) => {
+    const timeA = String(localLedgerDataMap[repoId]?.[a.batch.entryId]?.transactionTime || "");
+    const timeB = String(localLedgerDataMap[repoId]?.[b.batch.entryId]?.transactionTime || "");
+    const validA = validInventoryDate(timeA.slice(0, 10));
+    const validB = validInventoryDate(timeB.slice(0, 10));
+    if (validA !== validB) return validA ? -1 : 1;
+    if (!validA) return 0;
+    return timeA.localeCompare(timeB) || a.batch.entryId.localeCompare(b.batch.entryId) ||
+      a.batch.itemIndex - b.batch.itemIndex;
+  });
+  for (const state of sortedBatches) {
+    if (!state.invalid && state.remaining === 0 && state.finished > 0 && state.inUse === 0) continue;
+    const { batch, source } = state;
+    const row = inventoryElement("div", undefined, "inventory-batch");
+    const content = inventoryElement("div", undefined, "inventory-batch-content");
+    const actions = inventoryElement("div", undefined, "inventory-batch-actions");
+    if (!source) {
+      content.appendChild(inventoryElement("p", `${batch.sourceName} · ${currentLang === "zh" ? "账目已删除或商品行无法唯一匹配，请删除此关联后重新添加。" : "Entry deleted or item cannot be matched uniquely. Remove this link and add it again."}`, "inventory-warning"));
+    } else {
+      const link = inventoryLedgerButton(repoId, batch.entryId);
+      const date = String(source.entry.transactionTime || "").split(" ")[0];
+      const merchant = String(source.entry.merchant || "").trim();
+      const price = String(source.item.unitPrice ?? source.item.unit_price ?? "").trim();
+      const currency = String(source.entry.currency ?? "").trim();
+      link.append(
+        inventoryElement("span", `${[date || "—", merchant].filter(Boolean).join(" · ")} · ${currentLang === "zh" ? "单价" : "Unit price"} `),
+        inventoryElement("span", currency || (currentLang === "zh" ? "币种未记录" : "Currency not recorded"), "inventory-currency"),
+        inventoryElement("span", ` ${price || (currentLang === "zh" ? "未记录" : "Not recorded")}`));
+      const linkLine = inventoryElement("div", undefined, "inventory-batch-summary");
+      const purchase = inventoryElement("span", undefined, "inventory-batch-purchase");
+      const counts = inventoryElement("span", `${currentLang === "zh" ? "剩余" : "Remaining"}: ${state.remaining} · ${currentLang === "zh" ? "已使用" : "Used"}: ${state.used}`, "inventory-batch-counts");
+      purchase.appendChild(link);
+      if (state.inUse) purchase.appendChild(inventoryElement("span", currentLang === "zh" ? "使用中" : "In use", "due-warning inventory-in-use"));
+      linkLine.append(purchase, counts);
+      content.appendChild(linkLine);
+      if (state.invalid) content.appendChild(inventoryElement("p", currentLang === "zh" ? "已使用数量超过购买数量，请检查账目中的数量。" : "Used quantity exceeds purchased quantity. Check the quantity in the ledger.", "inventory-warning"));
+    }
+    const removeButton = inventoryButton("移除记录", "Remove", async () => {
+      const warning = currentLang === "zh"
+        ? "移除此购买记录及其使用记录？此操作不能撤销。"
+        : "Remove this purchase and its usage records? This cannot be undone.";
+      if (!confirm(warning)) return;
+      if (await saveInventory(repoId, data => {
+        const current = data.products.find(item => item.id === product.id);
+        if (!current) throw new Error("Inventory item no longer exists");
+        current.batches = current.batches.filter(item => item.id !== batch.id);
+        current.uses = current.uses.filter(use => use.batchId !== batch.id);
+      })) renderInventoryPage();
+    }, "danger");
+    actions.appendChild(removeButton);
+    row.append(content, actions);
+    attachInventorySwipeActions(row, actions, currentLang === "zh"
+      ? "购买记录，左滑或按回车显示移除按钮"
+      : "Purchase record, swipe left or press Enter to show remove button");
+    batchList.appendChild(row);
+  }
+  if (batchList.children.length) {
+    details.appendChild(inventoryElement("strong", currentLang === "zh" ? "现有库存" : "Current stock", "inventory-batches-heading"));
+  }
+  details.appendChild(batchList);
+
+  const active = product.uses.filter(use => use.endDate === null);
+  if (!active.length) {
+    const usage = inventoryElement("div", undefined, "inventory-controls inventory-start-controls");
+    const start = document.createElement("input");
+    start.type = "date";
+    start.value = inventoryToday();
+    usage.appendChild(inventoryLabeledInput(currentLang === "zh" ? "开始使用日期" : "Start date", start));
+    usage.appendChild(inventoryButton("开始使用", "Start using", async () => {
+      if (!start.value) return inventoryMessage("请填写开始使用日期。", "Enter a start date.");
+      if (summary.batches.some(state => state.invalid)) {
+        return inventoryMessage("请先处理无法匹配或使用数量超出的记录。", "Resolve unmatched or overused batches first.");
+      }
+      const available = summary.batches.filter(state => state.available > 0);
+      if (!available.length) return inventoryMessage("没有可开始使用的库存。", "No stock is available to start using.");
+      if (available.some(state => !/^\d{4}-\d{2}-\d{2}/.test(state.source.entry.transactionTime || ""))) {
+        return inventoryMessage("购买日期缺失，无法确定先入先出顺序。", "Purchase dates are missing; FIFO order cannot be determined.");
+      }
+      if (await saveInventory(repoId, data => {
+        const current = data.products.find(item => item.id === product.id);
+        if (!current) throw new Error("Inventory item no longer exists");
+        startInventoryUse(current, resolveInventoryBatches(localLedgerDataMap[repoId], data), start.value, crypto.randomUUID());
+      })) renderInventoryPage();
+    }, "primary"));
+    card.appendChild(usage);
+  }
+
+  if (active.length) {
+    const activeList = inventoryElement("div", undefined, "inventory-usage-list inventory-active-list");
+    for (const use of active) {
+      const item = inventoryElement("div", undefined, "inventory-usage");
+      const today = inventoryToday();
+      const batch = product.batches.find(item => item.id === use.batchId);
+      const usageInfo = inventoryElement("div", undefined, "inventory-usage-info");
+      usageInfo.append(
+        inventoryElement("span", `${currentLang === "zh" ? "开始使用" : "Started"}: ${use.startDate} `, "inventory-ledger-meta"),
+        inventoryUsageSummary(inventoryUsageDetails({ ...use, endDate: today }, batch, resolved),
+          true, validInventoryDate(use.startDate) && use.startDate > today));
+      item.appendChild(usageInfo);
+      const controls = inventoryElement("div", undefined, "inventory-controls");
+      const end = document.createElement("input");
+      end.type = "date";
+      end.min = use.startDate;
+      end.value = today < use.startDate ? use.startDate : today;
+      controls.appendChild(inventoryLabeledInput(currentLang === "zh" ? "用完日期" : "Finish date", end));
+      controls.appendChild(inventoryButton("用完", "Finish", async () => {
+        if (!end.value || end.value < use.startDate) {
+          return inventoryMessage("用完日期不能早于开始使用日期。", "Finish date cannot be before the start date.");
+        }
+        if (await saveInventory(repoId, data => {
+          const current = data.products.find(item => item.id === product.id);
+          if (!current) throw new Error("Inventory item no longer exists");
+          finishInventoryUse(current, use.id, end.value);
+        })) renderInventoryPage();
+      }, "primary"));
+      controls.appendChild(inventoryButton("取消开始", "Cancel start", async () => {
+        const warning = currentLang === "zh" ? "取消这件物品的开始使用记录？" : "Cancel the start record for this item?";
+        if (!confirm(warning)) return;
+        if (await saveInventory(repoId, data => {
+          const current = data.products.find(item => item.id === product.id);
+          if (!current) throw new Error("Inventory item no longer exists");
+          cancelInventoryUse(current, use.id);
+        })) renderInventoryPage();
+      }));
+      item.appendChild(controls);
+      activeList.appendChild(item);
+    }
+    card.appendChild(activeList);
+  }
+
+  const finished = product.uses.filter(use => use.endDate !== null)
+    .sort((a, b) => b.startDate.localeCompare(a.startDate));
+  const history = inventoryElement("div", undefined, "inventory-usage-list inventory-history");
+  history.id = `inventory-history-${product.id}`;
+  history.hidden = !inventoryHistoryExpanded.has(product.id);
+  if (!finished.length) {
+    history.appendChild(inventoryElement("p", currentLang === "zh" ? "暂无使用记录。" : "No usage history."));
+  } else {
+    for (const use of finished) {
+      const batch = product.batches.find(item => item.id === use.batchId);
+      const item = inventoryElement("div", undefined, "inventory-usage inventory-history-item");
+      const main = inventoryElement("div", undefined, "inventory-history-main");
+      const content = inventoryElement("div", undefined, "inventory-batch-content");
+      const actions = inventoryElement("div", undefined, "inventory-batch-actions");
+      const link = inventoryLedgerButton(repoId, batch.entryId);
+      const entry = localLedgerDataMap[repoId]?.[batch.entryId];
+      const purchaseDate = String(entry?.transactionTime || "").split(" ")[0];
+      const merchant = String(entry?.merchant || "").trim();
+      const purchase = [`${currentLang === "zh" ? "购买日期" : "Purchase date"}: ${purchaseDate || "—"}`, merchant].filter(Boolean).join(" · ");
+      const { price, currency, days, dailyPrice } = inventoryUsageDetails(use, batch, resolved);
+      const currencyLabel = currency || (currentLang === "zh" ? "币种未记录" : "Currency not recorded");
+      const purchaseLine = inventoryElement("span");
+      const purchasePrice = inventoryElement("span");
+      purchasePrice.title = currentLang === "zh" ? "购买单价" : "Purchase unit price";
+      purchasePrice.append(
+        inventoryElement("span", currentLang === "zh" ? "单价 " : "Unit price "),
+        inventoryElement("span", currencyLabel, "inventory-currency"),
+        inventoryElement("span", ` ${price.trim() || (currentLang === "zh" ? "未记录" : "Not recorded")}`));
+      purchaseLine.append(inventoryElement("span", `${purchase} · `), purchasePrice);
+      const usageLine = inventoryUsageSummary({ currency, days, dailyPrice });
+      link.appendChild(purchaseLine);
+      const usageInfo = inventoryElement("div", undefined, "inventory-usage-info");
+      usageInfo.append(usageLine,
+        inventoryElement("span", `${use.startDate} → ${use.endDate}`, "inventory-ledger-meta inventory-usage-dates"));
+      const linkLine = inventoryElement("div");
+      linkLine.appendChild(link);
+      content.append(linkLine, usageInfo);
+      const editor = inventoryElement("div", undefined, "inventory-history-editor");
+      editor.hidden = true;
+      const startInput = document.createElement("input");
+      startInput.type = "date";
+      startInput.value = use.startDate;
+      const endInput = document.createElement("input");
+      endInput.type = "date";
+      endInput.value = use.endDate;
+      editor.append(inventoryLabeledInput(currentLang === "zh" ? "开始日期" : "Start date", startInput),
+        inventoryLabeledInput(currentLang === "zh" ? "用完日期" : "Finish date", endInput));
+      const editControls = inventoryElement("div", undefined, "inventory-controls");
+      editControls.appendChild(inventoryButton("保存", "Save", async () => {
+        if (!validInventoryDate(startInput.value) || !validInventoryDate(endInput.value) || endInput.value < startInput.value) {
+          return inventoryMessage("请填写有效日期，且用完日期不能早于开始日期。", "Enter valid dates; the finish date cannot be before the start date.");
+        }
+        if (await saveInventory(repoId, data => {
+          const current = data.products.find(item => item.id === product.id);
+          if (!current) throw new Error("Inventory item no longer exists");
+          const currentUse = current.uses.find(item => item.id === use.id);
+          if (!currentUse || currentUse.startDate !== use.startDate || currentUse.endDate !== use.endDate) {
+            throw new Error("Inventory usage changed while editing");
+          }
+          editInventoryUse(current, use.id, startInput.value, endInput.value);
+        })) renderInventoryPage();
+      }, "primary"));
+      editControls.appendChild(inventoryButton("取消", "Cancel", () => {
+        startInput.value = use.startDate;
+        endInput.value = use.endDate;
+        editor.hidden = true;
+      }));
+      editor.appendChild(editControls);
+      const editButton = inventoryButton("编辑", "Edit", () => {
+        setVisible(false);
+        editor.hidden = false;
+        startInput.focus();
+      });
+      const deleteButton = inventoryButton("删除", "Delete", () => {
+        const current = inventoryData(settingsMap[repoId]).products.find(item => item.id === product.id);
+        if (!current) return inventoryMessage("库存物品已不存在。", "The inventory item no longer exists.");
+        const activeIds = current.uses.filter(item => item.endDate === null).map(item => item.id).sort();
+        const applyChoice = async restore => {
+          if (await saveInventory(repoId, data => {
+            const currentProduct = data.products.find(item => item.id === product.id);
+            if (!currentProduct) throw new Error("Inventory item no longer exists");
+            const currentUse = currentProduct.uses.find(item => item.id === use.id);
+            if (!currentUse || currentUse.startDate !== use.startDate || currentUse.endDate !== use.endDate) {
+              throw new Error("Inventory usage changed before deletion");
+            }
+            if (restore) {
+              const currentActiveIds = currentProduct.uses.filter(item => item.endDate === null).map(item => item.id).sort();
+              if (JSON.stringify(currentActiveIds) !== JSON.stringify(activeIds)) {
+                throw new Error("Active inventory usage changed before restoring");
+              }
+              restoreInventoryUse(currentProduct, use.id);
+            } else {
+              deleteInventoryUse(currentProduct, use.id);
+            }
+          })) renderInventoryPage();
+        };
+        showPopupWindow({
+          title: currentLang === "zh" ? "处理使用记录" : "Manage usage record",
+          message: currentLang === "zh"
+            ? `仅删除记录不会改变库存或当前使用中的物品，且无法撤销。撤回会恢复此物品为使用中${activeIds.length ? "，并取消当前使用中的记录" : ""}。`
+            : `Deleting only the record leaves stock and the current item unchanged and cannot be undone. Restoring marks this item as in use${activeIds.length ? " and cancels the current in-use record" : ""}.`,
+          buttons: [
+            { text: currentLang === "zh" ? "仅删除" : "Delete Only", onClick: () => applyChoice(false) },
+            { text: currentLang === "zh" ? "撤回" : "Undo", onClick: () => applyChoice(true) },
+            { text: currentLang === "zh" ? "取消" : "Cancel", primary: true, onClick: () => {} }
+          ],
+          onOutsideClick: popup => popup.remove()
+        });
+      }, "danger");
+      actions.append(editButton, deleteButton);
+      main.append(content, actions);
+      item.append(main, editor);
+      const setVisible = attachInventorySwipeActions(main, actions, currentLang === "zh"
+        ? "使用记录，左滑或按回车显示编辑和删除按钮"
+        : "Usage record, swipe left or press Enter to show edit and delete buttons");
+      history.appendChild(item);
+    }
+  }
+  const historyButton = inventoryButton("使用记录", "Usage history", () => {
+    history.hidden = !history.hidden;
+    if (history.hidden) inventoryHistoryExpanded.delete(product.id);
+    else inventoryHistoryExpanded.add(product.id);
+    historyButton.setAttribute("aria-expanded", String(!history.hidden));
+  });
+  historyButton.setAttribute("aria-controls", history.id);
+  historyButton.setAttribute("aria-expanded", String(!history.hidden));
+  const historySection = inventoryElement("div", undefined, "inventory-history-section");
+  historySection.append(historyButton, history);
+  const detailActions = inventoryElement("div", undefined, "inventory-details-actions");
+  detailActions.appendChild(saveButton);
+  detailActions.appendChild(inventoryButton("删除库存物品", "Delete inventory item", async () => {
+    const warning = currentLang === "zh" ? "删除此库存物品及其全部使用记录？账目不会删除。" : "Delete this inventory item and all its usage records? Ledger entries will not be deleted.";
+    if (!confirm(warning)) return;
+    if (await saveInventory(repoId, data => {
+      data.products = data.products.filter(item => item.id !== product.id);
+    })) renderInventoryPage();
+  }, "danger"));
+  details.appendChild(detailActions);
+  card.append(details, historySection);
+  container.appendChild(card);
+}
+
+document.getElementById("open-inventory").addEventListener("click", () => {
+  inventoryUI = { repoId: null, targetId: null, fallbackTargetId: null, query: "" };
+  inventoryExpanded.clear();
+  inventoryHistoryExpanded.clear();
+  showPage("inventory", currentLang === "zh" ? "库存管理" : "Inventory");
+});
+
+document.addEventListener("click", event => {
+  const clickedActions = event.target.closest?.(".inventory-batch-actions");
+  for (const row of document.querySelectorAll("#inventory-page :is(.inventory-batch, .inventory-history-main).show-actions")) {
+    if (clickedActions && row.contains(clickedActions)) continue;
+    setInventoryActionsVisible(row, row.querySelector(".inventory-batch-actions"), false);
+  }
+});
+
 let refreshGrocerySearchData = null;
 
 function validateGroceryData(data) {
@@ -14342,6 +15487,7 @@ async function RenderGrocerySearch() {
     refreshGrocerySearchData = null;
     document.getElementById("storeItemList").replaceChildren();
     document.getElementById("searchResults").replaceChildren();
+    document.getElementById("historyBox").replaceChildren();
     document.getElementById("itemBox").oninput = null;
     document.getElementById("manage-btn-headerbar").style.display = "none";
     showStatusMessage(currentLang === "zh"
@@ -14632,6 +15778,7 @@ async function RenderGrocerySearch() {
     const query = document.getElementById('itemBox').value.trim();
     const resultsContainer = document.getElementById('searchResults');
     resultsContainer.innerHTML = '';
+    renderLedgerPriceHistory(repo.id, query);
 
     if (!query) return;
 
@@ -14684,6 +15831,7 @@ async function RenderGrocerySearch() {
         resultsContainer.innerHTML = '';
         document.getElementById('itemBox').value = itemObj.item;
         document.getElementById('notesBox').value = itemObj.itemNotes;
+        renderLedgerPriceHistory(repo.id, itemObj.item);
 
         currentItem = { storeName, itemObj };
 
@@ -14702,6 +15850,7 @@ async function RenderGrocerySearch() {
       resultsContainer.appendChild(btn);
     });
   };
+  document.getElementById('itemBox').oninput();
 
   function renderManageGrocerySearchPage() {
     const container = document.getElementById("manage-store-list");
