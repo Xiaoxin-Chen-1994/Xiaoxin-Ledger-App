@@ -14725,7 +14725,7 @@ function inventoryUsageSummary({ currency, days, dailyPrice }, inProgress = fals
   const currencyLabel = currency || (currentLang === "zh" ? "币种未记录" : "Currency not recorded");
   const dayLabel = futureStart ? (currentLang === "zh" ? "尚未到开始日期" : "Start date is in the future")
     : days === null ? (currentLang === "zh" ? "使用天数不可用" : "Duration unavailable")
-      : currentLang === "zh" ? `${inProgress ? "已使用 " : "共使用 "}${days} 天`
+      : currentLang === "zh" ? `${inProgress ? "" : "共使用 "}${days} 天`
         : `${days} ${days === 1 ? "day" : "days"}${inProgress ? " used" : " total"}`;
   line.append(inventoryElement("span", `${dayLabel} · ${currentLang === "zh" ? "日均" : "Daily"} `),
     inventoryElement("span", currencyLabel, "inventory-currency"),
@@ -15118,10 +15118,11 @@ function renderInventoryProduct(container, repoId, product, resolved) {
       const today = inventoryToday();
       const batch = product.batches.find(item => item.id === use.batchId);
       const usageInfo = inventoryElement("div", undefined, "inventory-usage-info");
-      usageInfo.append(
-        inventoryElement("span", `${currentLang === "zh" ? "开始使用" : "Started"}: ${use.startDate} `, "inventory-ledger-meta"),
-        inventoryUsageSummary(inventoryUsageDetails({ ...use, endDate: today }, batch, resolved),
-          true, validInventoryDate(use.startDate) && use.startDate > today));
+      const started = inventoryElement("span",
+        `${currentLang === "zh" ? "开始使用" : "Started"}: ${use.startDate} · `, "inventory-ledger-meta");
+      started.appendChild(inventoryUsageSummary(inventoryUsageDetails({ ...use, endDate: today }, batch, resolved),
+        true, validInventoryDate(use.startDate) && use.startDate > today));
+      usageInfo.appendChild(started);
       item.appendChild(usageInfo);
       const controls = inventoryElement("div", undefined, "inventory-controls");
       const end = document.createElement("input");
